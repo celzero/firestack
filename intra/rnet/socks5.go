@@ -8,6 +8,7 @@ package rnet
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -28,9 +29,25 @@ import (
 
 var _ tx.Handler = (*socks5)(nil)
 
+type udpSummary struct {
+	ssu *ServerSummary
+	tx  atomic.Int64
+	rx  atomic.Int64
+}
+
+type udpDialKey struct {
+	srv    *tx.Server
+	tuple4 string
+}
+
+type udpDialCall struct {
+	done chan struct{}
+	err  error
+}
+
 type socks5 struct {
 	*tx.Server
-	sync.Mutex // protects listener fields
+	sync.Mutex // protects lifecycle state, Server, and listener fields
 
 	id       string
 	url      string
@@ -40,7 +57,10 @@ type socks5 struct {
 	queue    queueFn
 
 	smu       sync.RWMutex // protects summaries
-	summaries map[*tx.UDPExchange]*ServerSummary
+	summaries map[*tx.UDPExchange]*udpSummary
+
+	udpmu      sync.Mutex // coordinates concurrent first-packet UDP dials and deletion
+	udpDialing map[udpDialKey]*udpDialCall
 
 	done context.CancelFunc
 
@@ -50,7 +70,7 @@ type socks5 struct {
 	tcpListener *net.TCPListener
 	udpListener *net.UDPConn
 	runid       atomic.Uint64
-	status      atomic.Int32 // SOK, SKO, END
+	status      atomic.Int32 // SUP, SOK, SKO, END
 }
 
 type socks5handler struct {
@@ -75,6 +95,12 @@ func newSocks5Server(id, x string, ctl protect.Controller, listener ServerListen
 		usr = u.User.Username()    // may be empty
 		pwd, _ = u.User.Password() // may be empty
 	}
+	// RFC 1929 and tx.NewClassicServer require both username and password
+	// (each 1..255 bytes) when authentication is configured; rejecting
+	// partial credentials avoids silently opening an unauthenticated proxy.
+	if (len(usr) > 0) != (len(pwd) > 0) || len(usr) > 255 || len(pwd) > 255 {
+		return nil, errInvalidAuth
+	}
 
 	ctx, done := context.WithCancel(context.Background())
 	dialer := protect.MakeNsRDial(id, ctx, ctl)
@@ -87,18 +113,19 @@ func newSocks5Server(id, x string, ctl protect.Controller, listener ServerListen
 		return nil, err
 	}
 
-	hasauth := len(usr) > 0 || len(pwd) > 0
+	hasauth := len(usr) > 0 && len(pwd) > 0
 	log.I("svcsocks5: new %s listening at %s; auth? %t", id, host, hasauth)
 	s := &socks5{
-		Server:    server,
-		id:        id,
-		url:       host,
-		outbound:  dialer,
-		hdl:       &socks5handler{},
-		listener:  listener,
-		queue:     q,
-		summaries: make(map[*tx.UDPExchange]*ServerSummary),
-		done:      done,
+		Server:     server,
+		id:         id,
+		url:        host,
+		outbound:   dialer,
+		hdl:        &socks5handler{},
+		listener:   listener,
+		queue:      q,
+		summaries:  make(map[*tx.UDPExchange]*udpSummary),
+		udpDialing: make(map[udpDialKey]*udpDialCall),
+		done:       done,
 	}
 	s.status.Store(SUP)
 	return s, nil
@@ -124,17 +151,25 @@ func (h *socks5) Hop(p x.Proxy) error {
 }
 
 func (h *socks5) Start() error {
-	if h.status.Load() != SUP {
+	h.Lock()
+	defer h.Unlock()
+
+	st := h.status.Load()
+	if st == END {
+		return errServerEnd
+	}
+	if st != SUP {
 		return errSvcRunning
 	}
 
 	h.localaddr.Store("")
-	h.Lock()
 	srv := h.Server
-	h.Unlock()
-	if err := h.listen(srv); err != nil {
+	if err := h.listenLocked(srv); err != nil {
 		h.localaddr.Store("")
 		h.status.Store(END)
+		if h.done != nil {
+			h.done()
+		}
 		return err
 	}
 
@@ -143,16 +178,18 @@ func (h *socks5) Start() error {
 	go func() {
 		err := srv.RunnerGroup.Wait()
 		log.I("svcsocks5: %s exited; err? %v", h.ID(), err)
+		h.Lock()
 		if h.runid.Load() == runid {
 			h.localaddr.Store("")
 			h.status.Store(END)
 		}
+		h.Unlock()
 	}()
 	log.I("svcsocks5: %s started %s", h.ID(), h.GetLocalAddr())
 	return nil
 }
 
-func (h *socks5) listen(srv *tx.Server) error {
+func (h *socks5) listenLocked(srv *tx.Server) error {
 	tcpAddr, err := net.ResolveTCPAddr("tcp", srv.Addr)
 	if err != nil {
 		return err
@@ -173,10 +210,8 @@ func (h *socks5) listen(srv *tx.Server) error {
 	srv.Handle = h
 	srv.UDPConn = udpListener
 	srv.ServerAddr = udpListener.LocalAddr()
-	h.Lock()
 	h.tcpListener = tcpListener
 	h.udpListener = udpListener
-	h.Unlock()
 	h.localaddr.Store(tcpListener.Addr().String())
 	srv.RunnerGroup.Add(&runnergroup.Runner{
 		Start: func() error {
@@ -206,9 +241,50 @@ func (h *socks5) listen(srv *tx.Server) error {
 	return nil
 }
 
+func (h *socks5) negotiate(srv *tx.Server, conn net.Conn) error {
+	rq, err := tx.NewNegotiationRequestFrom(conn)
+	if err != nil {
+		return err
+	}
+	var got bool
+	for _, m := range rq.Methods {
+		if m == srv.Method {
+			got = true
+			break
+		}
+	}
+	if !got {
+		rp := tx.NewNegotiationReply(tx.MethodUnsupportAll)
+		_, _ = rp.WriteTo(conn)
+		return errInvalidAuth
+	}
+	rp := tx.NewNegotiationReply(srv.Method)
+	if _, err := rp.WriteTo(conn); err != nil {
+		return err
+	}
+	if srv.Method == tx.MethodUsernamePassword {
+		urq, err := tx.NewUserPassNegotiationRequestFrom(conn)
+		if err != nil {
+			return err
+		}
+		userOK := subtle.ConstantTimeCompare(urq.Uname, []byte(srv.UserName)) == 1
+		passOK := subtle.ConstantTimeCompare(urq.Passwd, []byte(srv.Password)) == 1
+		if !userOK || !passOK {
+			urp := tx.NewUserPassNegotiationReply(tx.UserPassStatusFailure)
+			_, _ = urp.WriteTo(conn)
+			return tx.ErrUserPassAuth
+		}
+		urp := tx.NewUserPassNegotiationReply(tx.UserPassStatusSuccess)
+		if _, err := urp.WriteTo(conn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *socks5) accept(srv *tx.Server, conn *net.TCPConn) {
 	defer clos(conn)
-	if err := srv.Negotiate(conn); err != nil {
+	if err := h.negotiate(srv, conn); err != nil {
 		log.W("svcsocks5: negotiate: %v", err)
 		return
 	}
@@ -241,15 +317,32 @@ func (h *socks5) Stop() error {
 }
 
 func (h *socks5) stop(perma bool) error {
+	h.Lock()
+	if !perma && h.status.Load() == END {
+		h.Unlock()
+		return errServerEnd
+	}
+	srv := h.Server
+	var fresh *tx.Server
+	var recreateErr error
+	if !perma {
+		fresh, recreateErr = tx.NewClassicServer(srv.Addr, "", srv.UserName, srv.Password, srv.TCPTimeout, srv.UDPTimeout)
+	}
 	h.runid.Add(1)
 	h.localaddr.Store("")
 
-	h.Lock()
-	srv := h.Server
 	tcpListener := h.tcpListener
 	udpListener := h.udpListener
 	h.tcpListener = nil
 	h.udpListener = nil
+
+	end := perma || recreateErr != nil
+	if end {
+		h.status.Store(END)
+	} else {
+		h.status.Store(SUP)
+		h.Server = fresh
+	}
 	h.Unlock()
 
 	var closeErr error
@@ -263,20 +356,10 @@ func (h *socks5) stop(perma bool) error {
 			closeErr = core.JoinErr(closeErr, err)
 		}
 	}
-	err := closeErr
-	if perma {
-		h.status.Store(END)
+	if end && h.done != nil {
 		h.done()
-	} else {
-		fresh, recreateErr := tx.NewClassicServer(srv.Addr, "", srv.UserName, srv.Password, srv.TCPTimeout, srv.UDPTimeout)
-		if recreateErr != nil {
-			h.status.Store(END)
-			return core.JoinErr(err, recreateErr)
-		}
-		h.Lock()
-		h.Server = fresh
-		h.Unlock()
 	}
+	err := core.JoinErr(closeErr, recreateErr)
 	log.I("svcsocks5: %s stopped, perma? %t; err? %v", h.ID(), perma, err)
 	return err
 }
@@ -284,16 +367,30 @@ func (h *socks5) stop(perma bool) error {
 func (h *socks5) Refresh() error {
 	err1 := h.stop(false)
 	if err1 != nil {
-		h.status.Store(END)
+		if !errors.Is(err1, errServerEnd) {
+			h.Lock()
+			h.status.Store(END)
+			h.Unlock()
+			if h.done != nil {
+				h.done()
+			}
+		}
 		return err1
 	}
 	time.Sleep(3 * time.Second) // arbitrary wait
-	h.status.Store(SUP)         // state transition
 	err2 := h.Start()
 
 	log.I("svcsocks5: %s refreshed; errs? %v; %v", h.ID(), err1, err2)
 
 	return err2
+}
+
+func (h *socks5) markKO() {
+	h.status.CompareAndSwap(SOK, SKO)
+}
+
+func (h *socks5) markOK() {
+	h.status.CompareAndSwap(SKO, SOK)
 }
 
 func (h *socks5) ID() string {
@@ -345,6 +442,11 @@ func (h *socks5) dial(network, src, dst string) (cid string, conn net.Conn, err 
 		return
 	}
 	tab := h.route(network, src, dst)
+	if tab == nil {
+		err = errBlocked
+		return
+	}
+	cid = tab.CID
 	if tab.Block {
 		err = errBlocked
 		return
@@ -354,7 +456,7 @@ func (h *socks5) dial(network, src, dst string) (cid string, conn net.Conn, err 
 	} else {
 		conn, err = h.outbound.Dial(network, dst)
 	}
-	return tab.CID, conn, err
+	return cid, conn, err
 }
 
 func (h *socks5) pid() (x string) {
@@ -448,7 +550,9 @@ func (h *socks5) tcphandle(s *tx.Server, ingress *net.TCPConn, r *tx.Request) (e
 		log.D4(cid, "svcsocks5: proxy-tcp: %s; socks5-connect %s", cid, r.Address())
 
 		if err != nil {
-			h.status.Store(SKO)
+			if !errors.Is(err, errBlocked) {
+				h.markKO()
+			}
 			log.E4(cid, "svcsocks5: proxy-tcp: %s; connect %s; err: %v", cid, r.Address(), err)
 			return err
 		}
@@ -473,9 +577,10 @@ func (h *socks5) tcphandle(s *tx.Server, ingress *net.TCPConn, r *tx.Request) (e
 		log.D("svcsocks5: proxy-tcp via udp: %s; socks5-tcp-udp %s", h.ID(), r.Address())
 		caddr, err := r.UDP(ingress, s.ServerAddr)
 		if err != nil {
-			h.status.Store(SKO)
+			h.markKO()
 			return err
 		}
+		h.markOK()
 
 		ch := make(chan byte)
 		defer close(ch)
@@ -512,7 +617,11 @@ func (h *socks5) udphandle(s *tx.Server, addr *net.UDPAddr, pkt *tx.Datagram) (e
 		ueraddr := egress.RemoteConn.RemoteAddr()
 		uecaddr := egress.ClientAddr
 
-		ssu := h.getSummary(egress)
+		us := h.getSummary(egress)
+		logcid := cid
+		if us != nil && us.ssu != nil {
+			logcid = svcid(us.ssu)
+		}
 
 		select {
 		case _, ok := <-ch:
@@ -520,10 +629,10 @@ func (h *socks5) udphandle(s *tx.Server, addr *net.UDPAddr, pkt *tx.Datagram) (e
 		default:
 			// writing to egress conn
 			n, werr := egress.RemoteConn.Write(data)
-			if ssu != nil {
-				ssu.Tx += int64(n)
+			if us != nil {
+				us.tx.Add(int64(n))
 			}
-			log.D4(cid, "svcsocks5: udp: %s; data sent; (err: %v / summary? %t)? client: %s server: %s remote: %s sz: %d", cid, werr, ssu != nil, uecaddr, ueladdr, ueraddr, n)
+			log.D4(logcid, "svcsocks5: udp: %s; data sent; (err: %v / summary? %t)? client: %s server: %s remote: %s sz: %d", logcid, werr, us != nil, uecaddr, ueladdr, ueraddr, n)
 			if werr != nil {
 				return werr
 			}
@@ -532,100 +641,182 @@ func (h *socks5) udphandle(s *tx.Server, addr *net.UDPAddr, pkt *tx.Datagram) (e
 	}
 
 	dst := pkt.Address()
-	tuple4 := src + dst
-	var egress *tx.UDPExchange
-	iue, ok := s.UDPExchanges.Get(tuple4)
-	if ok {
-		if egress, ok = iue.(*tx.UDPExchange); ok {
+	tuple4 := src + "|" + dst
+	if iue, ok := s.UDPExchanges.Get(tuple4); ok {
+		if egress, ok := iue.(*tx.UDPExchange); ok {
 			return send(egress, pkt.Data)
 		}
 	}
 
-	ssu := serverSummary(h.Type(), h.ID(), h.pid(), cid)
-	defer func() {
-		ssu.done(err)
-		if h.queue != nil {
-			h.queue(ssu)
+	key := udpDialKey{srv: s, tuple4: tuple4}
+	for {
+		h.udpmu.Lock()
+		if iue, ok := s.UDPExchanges.Get(tuple4); ok {
+			if egress, ok := iue.(*tx.UDPExchange); ok {
+				h.udpmu.Unlock()
+				return send(egress, pkt.Data)
+			}
+			s.UDPExchanges.Delete(tuple4)
 		}
-	}()
+		if call, ok := h.udpDialing[key]; ok {
+			h.udpmu.Unlock()
+			<-call.done
+			if call.err != nil {
+				return call.err
+			}
+			continue
+		}
+		call := &udpDialCall{done: make(chan struct{})}
+		if h.udpDialing == nil {
+			h.udpDialing = make(map[udpDialKey]*udpDialCall)
+		}
+		h.udpDialing[key] = call
+		h.udpmu.Unlock()
 
-	log.D4(svcid(ssu), "svcsocks5: udp: %s; dst %s", cid, dst)
+		egress, us, dialCID, openErr := h.openUDPExchange(src, dst, addr, pkt.Data, send)
+
+		h.udpmu.Lock()
+		call.err = openErr
+		if openErr == nil {
+			s.UDPExchanges.Set(tuple4, egress, -1)
+		}
+		delete(h.udpDialing, key)
+		close(call.done)
+		h.udpmu.Unlock()
+
+		if openErr != nil {
+			return openErr
+		}
+
+		go h.readUDPExchange(s, egress, us, dialCID, tuple4, dst, ch)
+		return nil
+	}
+}
+
+func (h *socks5) openUDPExchange(
+	src, dst string,
+	addr *net.UDPAddr,
+	data []byte,
+	send func(*tx.UDPExchange, []byte) error,
+) (*tx.UDPExchange, *udpSummary, string, error) {
 	cid, uc, err := h.dial("udp", src, dst)
+	ssu := serverSummary(h.Type(), h.ID(), h.pid(), cid)
+	log.D4(svcid(ssu), "svcsocks5: udp: %s; dst %s", cid, dst)
 	if err != nil {
 		if uc != nil {
 			clos(uc)
 		}
-		return err
+		if !errors.Is(err, errBlocked) {
+			h.markKO()
+		}
+		ssu.done(err)
+		if h.queue != nil {
+			h.queue(ssu)
+		}
+		return nil, nil, cid, err
 	}
 
-	egress = &tx.UDPExchange{
+	egress := &tx.UDPExchange{
 		ClientAddr: addr, // same as src
 		RemoteConn: uc,
 	}
+	us := &udpSummary{ssu: ssu}
+	h.setSummary(egress, us)
 
-	h.setSummary(egress, ssu)
-
-	log.D4(cid, "svcsocks5: udp: %s; remote conn for client: %s server: %s remote: %s", cid, addr, egress.RemoteConn.LocalAddr(), pkt.Address())
-	if err := send(egress, pkt.Data); err != nil {
-		log.E4(cid, "svcsocks5: udp: %s; send pkt %d to remote: %s; err %v", cid, len(pkt.Data), egress.RemoteConn.RemoteAddr(), err)
+	log.D4(cid, "svcsocks5: udp: %s; remote conn for client: %s server: %s remote: %s", cid, addr, egress.RemoteConn.LocalAddr(), dst)
+	if err := send(egress, data); err != nil {
+		log.E4(cid, "svcsocks5: udp: %s; send pkt %d to remote: %s; err %v", cid, len(data), egress.RemoteConn.RemoteAddr(), err)
 
 		h.delSummary(egress)
-
-		clos(egress.RemoteConn) // TODO: clos(egress) instead?
-		return err
+		clos(egress.RemoteConn)
+		h.markKO()
+		ssu.Tx = us.tx.Load()
+		ssu.done(err)
+		if h.queue != nil {
+			h.queue(ssu)
+		}
+		return nil, nil, cid, err
 	}
-	s.UDPExchanges.Set(src+dst, egress, -1)
 
-	go func(ue *tx.UDPExchange, dst string) {
-		bptr := core.Alloc()
-		b := *bptr
-		b = b[:cap(b)]
-		defer func() {
-			h.delSummary(ue)
+	h.markOK()
+	return egress, us, cid, nil
+}
 
-			clos(ue.RemoteConn)
-			s.UDPExchanges.Delete(src + dst)
+func (h *socks5) readUDPExchange(
+	s *tx.Server,
+	ue *tx.UDPExchange,
+	us *udpSummary,
+	cid, tuple4, dst string,
+	ch <-chan byte,
+) {
+	bptr := core.AllocRegion(core.B65536)
+	b := *bptr
+	b = b[:cap(b)]
+	var readErr error
+	defer func() {
+		h.delSummary(ue)
 
-			*bptr = b
-			core.Recycle(bptr)
-		}()
+		clos(ue.RemoteConn)
+		h.udpmu.Lock()
+		if cur, ok := s.UDPExchanges.Get(tuple4); ok && cur == ue {
+			s.UDPExchanges.Delete(tuple4)
+		}
+		h.udpmu.Unlock()
 
-		ueladdr := ue.RemoteConn.LocalAddr()
-		ueraddr := ue.RemoteConn.RemoteAddr()
-		uecaddr := ue.ClientAddr
-		for {
-			select {
-			case _, ok = <-ch:
-				log.D4(cid, "svcsocks5: udp: %s; tcp to udp addr %s associated closed; ch ok? %t", cid, uecaddr, ok)
-				return
-			default:
-				if err := h.setDeadline(ue.RemoteConn, s.UDPTimeout); err != nil {
-					return
-				}
-				// reading from egress
-				n, err := ue.RemoteConn.Read(b[:])
-				if err != nil {
-					log.E4(cid, "svcsocks5: udp: %s; read err: %v", cid, err)
-					return
-				}
-				ssu.Rx += int64(n)
-				log.D4(cid, "svcsocks5: udp: %s; got data; client: %s server: %s remote: %s data: %d", cid, uecaddr, ueladdr, ueraddr, n)
-				a, addr, port, err := tx.ParseAddress(dst)
-				if err != nil {
-					log.E4(cid, "svcsocks5: udp: %s; parse-addr err? %v", cid, err)
-					return
-				}
-				d1 := tx.NewDatagram(a, addr, port, b[:n])
-				// writing to ingress
-				if _, err := s.UDPConn.WriteToUDP(d1.Bytes(), ue.ClientAddr); err != nil {
-					log.E4(cid, "svcsocks5: udp: %s; write err: %v", cid, err)
-					return
-				}
-				log.V4(cid, "svcsocks5: udp: %s; data sent; client: %s server: %s remote: %s data: %#v %#v %#v %#v %#v %#d datagram address: %s", cid, uecaddr, ueladdr, ueraddr, d1.Rsv, d1.Frag, d1.Atyp, d1.DstAddr, d1.DstPort, len(d1.Data), d1.Address())
+		if us != nil && us.ssu != nil {
+			us.ssu.Tx = us.tx.Load()
+			us.ssu.Rx = us.rx.Load()
+			us.ssu.done(readErr)
+			if h.queue != nil {
+				h.queue(us.ssu)
 			}
 		}
-	}(egress, dst)
-	return nil
+
+		*bptr = b
+		core.Recycle(bptr)
+	}()
+
+	ueladdr := ue.RemoteConn.LocalAddr()
+	ueraddr := ue.RemoteConn.RemoteAddr()
+	uecaddr := ue.ClientAddr
+	for {
+		select {
+		case _, ok := <-ch:
+			log.D4(cid, "svcsocks5: udp: %s; tcp to udp addr %s associated closed; ch ok? %t", cid, uecaddr, ok)
+			return
+		default:
+			if err := h.setDeadline(ue.RemoteConn, s.UDPTimeout); err != nil {
+				readErr = err
+				return
+			}
+			// reading from egress
+			n, err := ue.RemoteConn.Read(b[:])
+			if err != nil {
+				readErr = err
+				log.E4(cid, "svcsocks5: udp: %s; read err: %v", cid, err)
+				return
+			}
+			us.rx.Add(int64(n))
+			log.D4(cid, "svcsocks5: udp: %s; got data; client: %s server: %s remote: %s data: %d", cid, uecaddr, ueladdr, ueraddr, n)
+			a, addr, port, err := tx.ParseAddress(dst)
+			if err != nil {
+				readErr = err
+				log.E4(cid, "svcsocks5: udp: %s; parse-addr err? %v", cid, err)
+				return
+			}
+			if a == tx.ATYPDomain && len(addr) > 0 {
+				addr = addr[1:]
+			}
+			d1 := tx.NewDatagram(a, addr, port, b[:n])
+			// writing to ingress
+			if _, err := s.UDPConn.WriteToUDP(d1.Bytes(), ue.ClientAddr); err != nil {
+				readErr = err
+				log.E4(cid, "svcsocks5: udp: %s; write err: %v", cid, err)
+				return
+			}
+			log.V4(cid, "svcsocks5: udp: %s; data sent; client: %s server: %s remote: %s data: %#v %#v %#v %#v %#v %#d datagram address: %s", cid, uecaddr, ueladdr, ueraddr, d1.Rsv, d1.Frag, d1.Atyp, d1.DstAddr, d1.DstPort, len(d1.Data), d1.Address())
+		}
+	}
 }
 
 func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc net.Conn, err error) {
@@ -633,7 +824,7 @@ func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc net.Conn
 	raddr := w.RemoteAddr()
 	if raddr == nil {
 		log.W4("svcsocks5: tcp: %s; err no remote addr", h.ID())
-		h.status.Store(SKO)
+		h.markKO()
 		err = errNoAddr
 		return
 	}
@@ -646,7 +837,9 @@ func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc net.Conn
 		}
 	}()
 	if err != nil {
-		h.status.Store(SKO)
+		if !errors.Is(err, errBlocked) {
+			h.markKO()
+		}
 
 		log.W4(cid, "svcsocks5: tcp: %s; dial remote %s; err: %v", cid, r.Address(), err)
 		dialerr := err
@@ -667,7 +860,7 @@ func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc net.Conn
 	laddr := rc.LocalAddr()
 	if laddr == nil {
 		log.W4(cid, "svcsocks5: tcp: %s; err no local addr", cid, laddr)
-		h.status.Store(SKO)
+		h.markKO()
 		err = errNoAddr
 		return
 	}
@@ -689,26 +882,33 @@ func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc net.Conn
 		return
 	}
 
+	if a == tx.ATYPDomain && len(addr) > 0 {
+		addr = addr[1:]
+	}
 	p := tx.NewReply(tx.RepSuccess, a, addr, port)
 	if _, err = p.WriteTo(w); err != nil {
 		log.E4(cid, "svcsocks5: tcp: %s; write-to remote %s; err: %v", cid, r.Address(), err)
 		return
 	}
+	h.markOK()
 	connected = true
 	return
 }
 
-func (h *socks5) getSummary(c *tx.UDPExchange) *ServerSummary {
+func (h *socks5) getSummary(c *tx.UDPExchange) *udpSummary {
 	h.smu.RLock()
 	defer h.smu.RUnlock()
 
 	return h.summaries[c]
 }
 
-func (h *socks5) setSummary(c *tx.UDPExchange, s *ServerSummary) {
+func (h *socks5) setSummary(c *tx.UDPExchange, s *udpSummary) {
 	h.smu.Lock()
 	defer h.smu.Unlock()
 
+	if h.summaries == nil {
+		h.summaries = make(map[*tx.UDPExchange]*udpSummary)
+	}
 	h.summaries[c] = s
 }
 

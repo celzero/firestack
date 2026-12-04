@@ -48,6 +48,7 @@ var (
 	errProxyPaused = errors.New("svc: proxy paused")
 	errNotProxy    = errors.New("svc: not a proxy")
 	errBlocked     = errors.New("svc: blocked")
+	errInvalidAuth = errors.New("svc: invalid auth credentials")
 
 	udptimeoutsec = 5 * 60                    // 5m
 	tcptimeoutsec = (2 * 60 * 60) + (40 * 60) // 2h40m
@@ -115,8 +116,12 @@ func (s *services) AddServer(typ, id, url string) (svc x.Server, err error) {
 	}
 
 	s.Lock()
+	old := s.servers[id]
 	s.servers[id] = svc
 	s.Unlock()
+	if old != nil {
+		_ = old.Stop()
+	}
 
 	log.I("svc: add: %s > %s", id, url)
 
@@ -154,9 +159,15 @@ func (s *services) Bridge(serverid, proxyid string) (err error) {
 }
 
 func (s *services) RemoveServer(id string) bool {
-	if svc, err := s.GetServer(id); err == nil {
-		_ = svc.Stop()
+	s.Lock()
+	svc, ok := s.servers[id]
+	if ok {
 		delete(s.servers, id)
+	}
+	s.Unlock()
+
+	if ok {
+		_ = svc.Stop()
 		return true
 	}
 	return false
