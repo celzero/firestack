@@ -194,39 +194,91 @@ func (h *httpx) route(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http
 	if tab.Block {
 		return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
 	}
-	ctx.UserData = serverSummary(h.Type(), sid, pid, tab.CID)
+	stat := &httpSummary{ssu: serverSummary(h.Type(), sid, pid, tab.CID), queue: h.queue}
+	if req.Body != nil {
+		req.Body = &countingReadCloser{ReadCloser: req.Body, count: &stat.tx}
+	}
+	ctx.UserData = stat
 	return req, nil
+}
+
+type httpSummary struct {
+	ssu   *ServerSummary
+	tx    atomic.Int64
+	rx    atomic.Int64
+	once  sync.Once
+	queue queueFn
+}
+
+func (s *httpSummary) done(errs ...error) {
+	s.once.Do(func() {
+		s.ssu.Tx = s.tx.Load()
+		s.ssu.Rx = s.rx.Load()
+		s.ssu.done(errs...)
+		if s.queue != nil {
+			s.queue(s.ssu)
+		}
+	})
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	count *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.count.Add(int64(n))
+	return n, err
+}
+
+type responseSummaryBody struct {
+	io.ReadCloser
+	stat *httpSummary
+
+	mu   sync.Mutex
+	err  error
+	once sync.Once
+}
+
+func (b *responseSummaryBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.stat.rx.Add(int64(n))
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.mu.Lock()
+		if b.err == nil {
+			b.err = err
+		}
+		b.mu.Unlock()
+	}
+	return n, err
+}
+
+func (b *responseSummaryBody) Close() (err error) {
+	b.once.Do(func() {
+		err = b.ReadCloser.Close()
+		b.mu.Lock()
+		readErr := b.err
+		b.mu.Unlock()
+		b.stat.done(readErr, err)
+	})
+	return err
 }
 
 func (h *httpx) summarize(res *http.Response, ctx *tx.ProxyCtx) *http.Response {
 	if ctx == nil || ctx.UserData == nil {
-		// Pre-route rejections (e.g. 407 auth denial, 403 block, 503 unavailable) do not attach a summary.
 		return res
 	}
-	ssu, ok := ctx.UserData.(*ServerSummary)
-	if !ok || ssu == nil {
-		log.W("svchttp: summarize: invalid userdata %v", ctx.UserData)
+	stat, ok := ctx.UserData.(*httpSummary)
+	if !ok || stat == nil {
+		log.W("svchttp: summarize: invalid userdata %T", ctx.UserData)
 		return res
 	}
-	var req *http.Request
-	if res != nil {
-		req = res.Request
-		if res.ContentLength > 0 {
-			ssu.Rx = res.ContentLength
-		}
+	if res == nil || res.Body == nil {
+		stat.done(ctx.Error)
+		return res
 	}
-	if req == nil {
-		req = ctx.Req
-	}
-	if req != nil && req.ContentLength > 0 {
-		ssu.Tx = req.ContentLength
-	}
-	if ctx.Error != nil {
-		ssu.done(ctx.Error)
-	} else {
-		ssu.done()
-	}
-	h.enqueue(ssu)
+	res.Body = &responseSummaryBody{ReadCloser: res.Body, stat: stat}
 	return res
 }
 
@@ -306,14 +358,14 @@ func (h *httpx) hijackConnect(host string, req *http.Request, client net.Conn, c
 	}
 	cid := svcid(ssu)
 
-	target, err := h.Tr.DialContext(context.Background(), "tcp", host)
-	if err != nil {
-		http502(client, err, ssu)
+	if req == nil || !req.ProtoAtLeast(1, 1) {
+		http502(client, errNoAddr, ssu)
 		h.enqueue(ssu)
 		return
 	}
-	if req == nil || !req.ProtoAtLeast(1, 1) {
-		http502(client, errNoAddr, ssu)
+	target, err := h.Tr.DialContext(req.Context(), "tcp", host)
+	if err != nil {
+		http502(client, err, ssu)
 		h.enqueue(ssu)
 		return
 	}
@@ -373,7 +425,7 @@ func http502(w io.WriteCloser, err1 error, ssu *ServerSummary) {
 }
 
 func pipeConnect(dst, src net.Conn, cid string) pipefin {
-	n, err := core.Pipe(dst, src)
+	n, err := core.Stream(dst, &idleReadConn{Conn: src})
 	log.D4(cid, "svchttp: pipe: done; src(%v) -> dst(%v); n=%d; err? %v", src.RemoteAddr(), dst.RemoteAddr(), n, err)
 
 	if err != nil {
@@ -381,15 +433,23 @@ func pipeConnect(dst, src net.Conn, cid string) pipefin {
 	} else {
 		if d, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = d.CloseWrite()
-		} else {
-			// dst cannot half-close; close it to propagate EOF and unblock the peer reader.
-			_ = dst.Close()
 		}
 		if s, ok := src.(interface{ CloseRead() error }); ok {
 			_ = s.CloseRead()
 		}
 	}
 	return pipefin{ex: n, err: err}
+}
+
+type idleReadConn struct {
+	net.Conn
+}
+
+func (c *idleReadConn) Read(p []byte) (int, error) {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(time.Duration(tcptimeoutsec) * time.Second)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
 }
 
 func (h *httpx) Hop(p x.Proxy) error {

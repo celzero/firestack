@@ -284,6 +284,11 @@ func (h *socks5) negotiate(srv *tx.Server, conn net.Conn) error {
 
 func (h *socks5) accept(srv *tx.Server, conn *net.TCPConn) {
 	defer clos(conn)
+	const handshakeTimeout = 10 * time.Second
+	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		log.W("svcsocks5: negotiate deadline: %v", err)
+		return
+	}
 	if err := h.negotiate(srv, conn); err != nil {
 		log.W("svcsocks5: negotiate: %v", err)
 		return
@@ -291,6 +296,10 @@ func (h *socks5) accept(srv *tx.Server, conn *net.TCPConn) {
 	req, err := srv.GetRequest(conn)
 	if err != nil {
 		log.W("svcsocks5: request: %v", err)
+		return
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		log.W("svcsocks5: clear negotiate deadline: %v", err)
 		return
 	}
 	if err := srv.Handle.TCPHandle(srv, conn, req); err != nil {
@@ -486,12 +495,11 @@ func (h *socks5) candial() error {
 	return nil // ok
 }
 
-func (h *socks5) setDeadline(c net.Conn, secs int) error {
+func (h *socks5) setReadDeadline(c net.Conn, secs int) error {
 	if secs == 0 { // no op
 		return nil
 	}
-	ttl := time.Duration(secs) * time.Second
-	return c.SetDeadline(time.Now().Add(ttl))
+	return c.SetReadDeadline(time.Now().Add(time.Duration(secs) * time.Second))
 }
 
 type pipefin struct {
@@ -507,27 +515,42 @@ func (h *socks5) pipe(r, w net.Conn, finch chan<- pipefin) {
 		*bptr = bf
 		core.Recycle(bptr)
 	}()
-	ex := int64(0)
+
+	var ex int64
 	laddr := r.LocalAddr()
 	raddr := w.RemoteAddr()
 	for {
-		if err := h.setDeadline(r, tcptimeoutsec); err != nil {
+		if err := h.setReadDeadline(r, tcptimeoutsec); err != nil {
 			finch <- pipefin{ex, err}
-			break
+			return
 		}
-		n, err := r.Read(bf[:])
-		ex += int64(n)
-		if err != nil {
-			log.E("svcsocks5: tcp: %s; read %s; err: %v", h.ID(), laddr, err)
-			finch <- pipefin{ex, err}
-			break
+		n, readErr := r.Read(bf[:])
+		if n > 0 {
+			written, writeErr := w.Write(bf[:n])
+			ex += int64(written)
+			if writeErr != nil {
+				log.E("svcsocks5: tcp: %s; write %s; err: %v", h.ID(), raddr, writeErr)
+				finch <- pipefin{ex, writeErr}
+				return
+			}
+			if written != n {
+				finch <- pipefin{ex, io.ErrShortWrite}
+				return
+			}
+			log.V("svcsocks5: tcp: %s; %s -> %s; %d bytes", h.ID(), laddr, raddr, n)
 		}
-		if _, err := w.Write(bf[0:n]); err != nil {
-			log.E("svcsocks5: tcp: %s; write %s; err: %v", h.ID(), raddr, err)
-			finch <- pipefin{ex, err}
-			break
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if cw, ok := w.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				finch <- pipefin{ex: ex}
+			} else {
+				log.E("svcsocks5: tcp: %s; read %s; err: %v", h.ID(), laddr, readErr)
+				finch <- pipefin{ex, readErr}
+			}
+			return
 		}
-		log.V("svcsocks5: tcp: %s; %s -> %s; %d bytes", h.ID(), laddr, raddr, n)
 	}
 }
 
@@ -563,8 +586,23 @@ func (h *socks5) tcphandle(s *tx.Server, ingress *net.TCPConn, r *tx.Request) (e
 		fintxch := make(chan pipefin, 1)
 		go h.pipe(egress, ingress, finrxch) // read from egress, write to ingress
 		go h.pipe(ingress, egress, fintxch) // read from ingress, write to egress
-		finrx := <-finrxch
-		fintx := <-fintxch
+
+		var finrx, fintx pipefin
+		var rxDone, txDone bool
+		for !rxDone || !txDone {
+			select {
+			case finrx = <-finrxch:
+				rxDone = true
+				if finrx.err != nil {
+					clos(ingress, egress)
+				}
+			case fintx = <-fintxch:
+				txDone = true
+				if fintx.err != nil {
+					clos(ingress, egress)
+				}
+			}
+		}
 
 		err = core.JoinErr(finrx.err, fintx.err)
 
@@ -785,7 +823,7 @@ func (h *socks5) readUDPExchange(
 			log.D4(cid, "svcsocks5: udp: %s; tcp to udp addr %s associated closed; ch ok? %t", cid, uecaddr, ok)
 			return
 		default:
-			if err := h.setDeadline(ue.RemoteConn, s.UDPTimeout); err != nil {
+			if err := h.setReadDeadline(ue.RemoteConn, s.UDPTimeout); err != nil {
 				readErr = err
 				return
 			}

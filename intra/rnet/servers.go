@@ -123,7 +123,7 @@ func (s *services) AddServer(typ, id, url string) (svc x.Server, err error) {
 		_ = old.Stop()
 	}
 
-	log.I("svc: add: %s > %s", id, url)
+	log.I("svc: add: %s > %s", id, svc.GetAddr())
 
 	return svc, nil
 }
