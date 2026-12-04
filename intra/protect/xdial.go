@@ -39,10 +39,10 @@ type DialFn func(network, addr string) (net.Conn, error)
 
 type RDialer interface {
 	ID() string
-	// Dial creates a connection to the given address,
-	// the resulting net.Conn must be a *net.TCPConn if
-	// network is "tcp" or "tcp4" or "tcp6" and must be
-	// a *net.UDPConn if network is "udp" or "udp4" or "udp6".
+	// Dial creates a connection to the given address. Stream and
+	// packet-oriented callers must accept any net.Conn implementation.
+	// Callers may not get back a *net.TCPConn or *net.UDPConn despite
+	// network (as in the case of rnet/services).
 	Dial(network, addr string) (Conn, error)
 	// DialBind is like Dial but creates a connection to
 	// the remote address bounded from the local port (not ip).

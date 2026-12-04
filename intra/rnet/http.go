@@ -8,10 +8,14 @@ package rnet
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,8 +28,6 @@ import (
 	tx "github.com/elazarl/goproxy"
 )
 
-type dialFn func(network, addr string) (net.Conn, error)
-
 type httpx struct {
 	id       string
 	host     string
@@ -37,8 +39,10 @@ type httpx struct {
 	usetls   bool
 
 	// mutable fields below
-	sync.Mutex          // protects tx.ProxyHttpServer
-	*tx.ProxyHttpServer // changed by Hop()
+	sync.Mutex // protects lifecycle state and svc
+	*tx.ProxyHttpServer
+	localaddr core.MutexValue[string]
+	runid     atomic.Uint64
 
 	status atomic.Int32 // status of the server
 }
@@ -70,7 +74,6 @@ func newHttpServer(id, x string, ctl protect.Controller, listener ServerListener
 	hproxy := tx.NewProxyHttpServer()
 	hproxy.Logger = log.Glogger
 	hproxy.Tr = &http.Transport{
-		DialContext:           dialer.DialContext, // overriden by Hop()
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
@@ -100,7 +103,8 @@ func newHttpServer(id, x string, ctl protect.Controller, listener ServerListener
 		listener:        listener,
 		queue:           q,
 	}
-	hx.status.Store(SOK)
+	hx.status.Store(SUP)
+	hproxy.Tr.DialContext = hx.dial
 	hproxy.OnRequest().HandleConnectFunc(hx.routeConnect)
 	hproxy.OnRequest().DoFunc(hx.route)
 	hproxy.OnResponse().DoFunc(hx.summarize)
@@ -118,18 +122,52 @@ func (au *AuthHandle) notok() tx.ReqConditionFunc {
 		if len(au.usr) == 0 && len(au.pwd) == 0 {
 			return false // no auth; do not handle
 		}
-		u, p, ok := req.BasicAuth()
-		return !ok || u != au.usr || p != au.pwd // handle if match
+		if req == nil && ctx != nil {
+			req = ctx.Req
+		}
+		username, password, ok := parseProxyBasicAuth(req)
+		return !ok ||
+			subtle.ConstantTimeCompare([]byte(username), []byte(au.usr)) != 1 ||
+			subtle.ConstantTimeCompare([]byte(password), []byte(au.pwd)) != 1
 	}
 }
 
+func parseProxyBasicAuth(req *http.Request) (username, password string, ok bool) {
+	if req == nil {
+		return "", "", false
+	}
+	auth := req.Header.Get("Proxy-Authorization")
+	const prefix = "Basic "
+	if len(auth) < len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return "", "", false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(auth[len(prefix):]))
+	if err != nil {
+		return "", "", false
+	}
+	username, password, ok = strings.Cut(string(decoded), ":")
+	return
+}
+
 func (au *AuthHandle) denyConnect(host string, ctx *tx.ProxyCtx) (*tx.ConnectAction, string) {
-	act := &tx.ConnectAction{Action: tx.ConnectProxyAuthHijack, TLSConfig: tx.TLSConfigFromCA(&tx.GoproxyCa)}
-	return act, host // "host" is unused when action is ConnectProxyAuthHijack
+	return &tx.ConnectAction{
+		Action: tx.ConnectHijack,
+		Hijack: func(_ *http.Request, client net.Conn, _ *tx.ProxyCtx) {
+			defer clos(client)
+			_, _ = io.WriteString(client,
+				"HTTP/1.1 407 Proxy Authentication Required\r\n"+
+					"Proxy-Authenticate: Basic realm=\"rethink\"\r\n"+
+					"Content-Length: 0\r\n"+
+					"Connection: close\r\n\r\n")
+		},
+	}, host
 }
 
 func (au *AuthHandle) denyRequest(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http.Response) {
-	return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusUnauthorized, "Unauthorized")
+	res := tx.NewResponse(req, tx.ContentTypeText, http.StatusProxyAuthRequired, "Proxy Authentication Required")
+	res.Header.Set("Proxy-Authenticate", `Basic realm="rethink"`)
+	res.Close = true
+	return req, res
 }
 
 // using ctx.UserData to store summary
@@ -137,11 +175,22 @@ func (au *AuthHandle) denyRequest(req *http.Request, ctx *tx.ProxyCtx) (*http.Re
 // and counting bytes via a wrapped read-writer
 // github.com/elazarl/goproxy/blob/2592e75ae0/examples/goproxy-stats/main.go#L61
 func (h *httpx) route(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http.Response) {
+	if err := h.candial(); err != nil {
+		return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusServiceUnavailable, err.Error())
+	}
 	src := req.RemoteAddr
+	dst := req.Host
+	if req.URL != nil && req.URL.Host != "" {
+		dst = req.URL.Host
+	}
 	sid := h.id
 	pid := h.pid()
-	tab := h.listener.SvcRoute(sid, pid, "tcp", src, req.Host)
-	log.D4(tab.CID, "svchttp: route: tab(%v) id(%s) p(%s) src(%s) dst(%s)", tab, h.id, pid, src, req.Host)
+	tab := h.listener.SvcRoute(sid, pid, "tcp", src, dst)
+	if tab == nil {
+		log.E("svchttp: route: nil tab id(%s) p(%s) src(%s) dst(%s)", h.id, pid, src, dst)
+		return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
+	}
+	log.D4(tab.CID, "svchttp: route: tab(%v) id(%s) p(%s) src(%s) dst(%s)", tab, h.id, pid, src, dst)
 	if tab.Block {
 		return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
 	}
@@ -150,89 +199,164 @@ func (h *httpx) route(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http
 }
 
 func (h *httpx) summarize(res *http.Response, ctx *tx.ProxyCtx) *http.Response {
-	req := res.Request
-	if ctx.UserData == nil {
-		if req != nil {
-			log.W("svchttp: summarize for %s<-%s missing; n: %d", req.Host, req.RemoteAddr, req.ContentLength)
-		} else {
-			log.W("svchttp: summarize missing")
-		}
+	if ctx == nil || ctx.UserData == nil {
+		// Pre-route rejections (e.g. 407 auth denial, 403 block, 503 unavailable) do not attach a summary.
+		return res
 	}
 	ssu, ok := ctx.UserData.(*ServerSummary)
-	if !ok {
+	if !ok || ssu == nil {
 		log.W("svchttp: summarize: invalid userdata %v", ctx.UserData)
 		return res
 	}
-	ssu.Rx = res.ContentLength
-	if req != nil {
+	var req *http.Request
+	if res != nil {
+		req = res.Request
+		if res.ContentLength > 0 {
+			ssu.Rx = res.ContentLength
+		}
+	}
+	if req == nil {
+		req = ctx.Req
+	}
+	if req != nil && req.ContentLength > 0 {
 		ssu.Tx = req.ContentLength
 	}
-	ssu.done(errNop)
-	if h.queue != nil {
-		h.queue(ssu)
+	if ctx.Error != nil {
+		ssu.done(ctx.Error)
+	} else {
+		ssu.done()
 	}
+	h.enqueue(ssu)
 	return res
 }
 
+func normalizeConnectHost(host string) (string, bool) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", false
+	}
+	addr, port, err := net.SplitHostPort(host)
+	if err != nil {
+		// Default missing port only for bare hosts (no colon) or bare IPv6 addresses.
+		if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+			return "", false
+		}
+		addr, port = host, "80"
+	}
+	if addr == "" {
+		return "", false
+	}
+	if port == "" {
+		port = "80"
+	}
+	return net.JoinHostPort(addr, port), true
+}
+
 func (h *httpx) routeConnect(host string, ctx *tx.ProxyCtx) (*tx.ConnectAction, string) {
-	src := h.svc.Addr
-	dst := ctx.Req.Host
-	sid := h.id
-	pid := h.pid()
-	tab := h.listener.SvcRoute(sid, pid, "tcp", src, host)
-	log.D4(tab.CID, "svchttp: routeConnect: tab(%v) id(%s) p(%s) src(%s) dst(%s)", tab, h.id, pid, src, dst)
-	if tab.Block {
+	src := ""
+	var req *http.Request
+	if ctx != nil && ctx.Req != nil {
+		req = ctx.Req
+		src = req.RemoteAddr
+	} else {
+		log.E("svchttp: routeConnect: missing request context")
 		return tx.RejectConnect, host
 	}
+	if err := h.candial(); err != nil {
+		log.E("svchttp: routeConnect: cannot %s dial: %v", host, err)
+		ctx.Resp = tx.NewResponse(req, tx.ContentTypeText, http.StatusServiceUnavailable, err.Error())
+		return tx.RejectConnect, host
+	}
+
+	target, ok := normalizeConnectHost(host)
+	if !ok {
+		log.W("svchttp: routeConnect: invalid host(%s) from %s", host, src)
+		ctx.Resp = tx.NewResponse(req, tx.ContentTypeText, http.StatusBadRequest, "Bad Request")
+		return tx.RejectConnect, host
+	}
+
+	sid := h.id
+	pid := h.pid()
+	tab := h.listener.SvcRoute(sid, pid, "tcp", src, target)
+	if tab == nil {
+		log.W("svchttp: routeConnect: nil tab id(%s) p(%s) src(%s) dst(%s)", h.id, pid, src, target)
+		ctx.Resp = tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
+		return tx.RejectConnect, target
+	}
+	log.D4(tab.CID, "svchttp: routeConnect: tab(%v) id(%s) p(%s) src(%s) dst(%s)", tab, h.id, pid, src, target)
+	if tab.Block {
+		ctx.Resp = tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
+		return tx.RejectConnect, target
+	}
 	ctx.UserData = serverSummary(h.Type(), sid, pid, tab.CID)
-	hijackact := &tx.ConnectAction{Action: tx.ConnectHijack, Hijack: h.hijackConnect}
-	return hijackact, host
+	hijackact := &tx.ConnectAction{
+		Action: tx.ConnectHijack,
+		Hijack: func(r *http.Request, client net.Conn, c *tx.ProxyCtx) {
+			h.hijackConnect(target, r, client, c)
+		},
+	}
+	return hijackact, target
 }
 
 // from: https://github.com/elazarl/goproxy/blob/2592e75ae0/https.go#L126-L154
-func (h *httpx) hijackConnect(req *http.Request, client net.Conn, ctx *tx.ProxyCtx) {
-	ssu, _ := ctx.UserData.(*ServerSummary)
-	cid := svcid(ssu)
-	host := req.Host
-	addr, port, err := net.SplitHostPort(req.Host)
-	if err != nil {
-		log.W4(cid, "svchttp: hijackConnect: host(%s) not valid addr/port err %v", host, err)
-	} else if len(port) <= 0 {
-		host = net.JoinHostPort(addr, "80")
+func (h *httpx) hijackConnect(host string, req *http.Request, client net.Conn, ctx *tx.ProxyCtx) {
+	var ssu *ServerSummary
+	if ctx != nil {
+		ssu, _ = ctx.UserData.(*ServerSummary)
 	}
+	cid := svcid(ssu)
+
 	target, err := h.Tr.DialContext(context.Background(), "tcp", host)
 	if err != nil {
 		http502(client, err, ssu)
+		h.enqueue(ssu)
 		return
 	}
-	log.D4(cid, "Accepting CONNECT to %s; cid: %s", host, cid)
-	n, err := client.Write([]byte("HTTP/1.0 200 Connection established\r\n\r\n"))
+	if req == nil || !req.ProtoAtLeast(1, 1) {
+		http502(client, errNoAddr, ssu)
+		h.enqueue(ssu)
+		return
+	}
+	statusLine := "HTTP/1.1 200 Connection established\r\n\r\n"
+	n, err := client.Write([]byte(statusLine))
 	if err != nil {
 		log.W4(cid, "svchttp: hijackConnect: failed client write (%d); err %v", n, err)
-		http502(client, err, ssu)
+		clos(client, target)
+		ssu.done(err)
+		h.enqueue(ssu)
 		return
 	}
 
 	go func() {
+		defer clos(client, target)
+
+		var txRes, rxRes pipefin
 		wg := &sync.WaitGroup{}
 		wg.Add(2)
 
-		dst, ok1 := target.(*net.TCPConn)
-		src, ok2 := client.(*net.TCPConn)
-		if ok1 && ok2 {
-			go pipetcp(dst, src, ssu, wg)
-			go pipetcp(src, dst, ssu, wg)
-			wg.Wait()
-		} else {
-			go pipeconn(target, client, ssu, wg)
-			go pipeconn(client, target, ssu, wg)
-			wg.Wait()
-			clos(client, target)
+		go func() {
+			defer wg.Done()
+			txRes = pipeConnect(target, client, cid) // client -> target (upload/Tx)
+		}()
+		go func() {
+			defer wg.Done()
+			rxRes = pipeConnect(client, target, cid) // target -> client (download/Rx)
+		}()
+		wg.Wait()
+
+		if ssu != nil {
+			ssu.Tx = txRes.ex
+			ssu.Rx = rxRes.ex
+			ssu.done(txRes.err, rxRes.err)
 		}
-		if h.queue != nil {
-			h.queue(ssu)
-		}
+		h.enqueue(ssu)
 	}()
+}
+
+func (h *httpx) enqueue(ssu *ServerSummary) {
+	if h.queue != nil && ssu != nil {
+		h.queue(ssu)
+	}
 }
 
 func clos(cs ...io.Closer) {
@@ -248,24 +372,24 @@ func http502(w io.WriteCloser, err1 error, ssu *ServerSummary) {
 	log.D4(svcid(ssu), "svchttp: http502: done http-connect; errs? %v", core.JoinErr(err1, err2, err3))
 }
 
-func pipeconn(dst net.Conn, src net.Conn, ssu *ServerSummary, wg *sync.WaitGroup) {
-	var err error
-	defer wg.Done()
-	defer ssu.done(err) // done handles nil ssu
+func pipeConnect(dst, src net.Conn, cid string) pipefin {
+	n, err := core.Pipe(dst, src)
+	log.D4(cid, "svchttp: pipe: done; src(%v) -> dst(%v); n=%d; err? %v", src.RemoteAddr(), dst.RemoteAddr(), n, err)
 
-	_, err = core.Pipe(dst, src)
-	log.D4(svcid(ssu), "svchttp: pipeconn: done; err src(%s) -> dst(%s); err? %v", src.RemoteAddr(), dst.RemoteAddr(), err)
-}
-
-func pipetcp(dst, src *net.TCPConn, ssu *ServerSummary, wg *sync.WaitGroup) {
-	_, err1 := core.Pipe(dst, src)
-	log.D4(svcid(ssu), "svchttp: pipetcp: done; src (%s) -> dst(%s); err? %v", src.RemoteAddr(), dst.RemoteAddr(), err1)
-	err2 := dst.CloseWrite()
-	err3 := src.CloseRead()
-	if ssu != nil {
-		ssu.done(err1, err2, err3)
+	if err != nil {
+		clos(dst, src)
+	} else {
+		if d, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = d.CloseWrite()
+		} else {
+			// dst cannot half-close; close it to propagate EOF and unblock the peer reader.
+			_ = dst.Close()
+		}
+		if s, ok := src.(interface{ CloseRead() error }); ok {
+			_ = s.CloseRead()
+		}
 	}
-	wg.Done()
+	return pipefin{ex: n, err: err}
 }
 
 func (h *httpx) Hop(p x.Proxy) error {
@@ -274,71 +398,135 @@ func (h *httpx) Hop(p x.Proxy) error {
 		return errServerEnd
 	}
 
-	dialer := h.dialer.Dial
 	if p == nil || core.IsNil(p) {
 		h.hdl.px.Store(nil) // clear
-		// h.ProxyHttpServer.Tr.DialContext = h.dialer.DialContext
 	} else if pp, ok := p.(ipn.Proxy); ok {
 		h.hdl.px.Store(pp)
-		dialer = pp.Dialer().Dial
 	} else {
 		log.E("svchttp: hop: %s; failed: %T not ipn.Proxy", h.ID(), p)
 		return errNotProxy
 	}
 
+	if h.Tr != nil {
+		h.Tr.CloseIdleConnections()
+	}
+
 	log.D("svchttp: hop: %s over proxy? %t via %s", h.ID(), p != nil, h.GetAddr())
 
-	h.swap(dialer)
 	return nil
 }
 
-func (h *httpx) swap(f dialFn) {
-	h.Lock()
-	defer h.Unlock()
-	// todo: reads are not synchronized!
-	h.ProxyHttpServer.Tr.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-		return f(network, addr)
+func (h *httpx) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if err := h.candial(); err != nil {
+		return nil, err
 	}
+	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+		return px.Dialer().Dial(network, addr)
+	}
+	return h.dialer.DialContext(ctx, network, addr)
 }
 
 func (h *httpx) Start() error {
-	if h.status.Load() == END {
+	h.Lock()
+	defer h.Unlock()
+
+	st := h.status.Load()
+	if st == END {
+		return errServerEnd
+	}
+	if st != SUP {
 		return errSvcRunning
 	}
+	h.localaddr.Store("")
+	if h.usetls {
+		h.status.Store(END)
+		log.E("svchttp: %s cannot start; tls is unimplemented", h.ID())
+		return errors.ErrUnsupported
+	}
+
+	svc := h.svc
+	ln, err := net.Listen("tcp", svc.Addr)
+	if err != nil {
+		h.status.Store(END)
+		return err
+	}
+
+	runid := h.runid.Add(1)
+	h.localaddr.Store(ln.Addr().String())
 	h.status.Store(SOK)
 	go func() {
-		if h.usetls {
-			h.status.Store(END)
-			log.E("svchttp: %s cannot start; tls is unimplemented", h.ID())
-			return
-		}
-		err := h.svc.ListenAndServe()
+		err := svc.Serve(ln)
 		log.I("svchttp: %s exited; err? %v", h.ID(), err)
-		h.status.Store(END)
+		h.Lock()
+		if h.runid.Load() == runid {
+			h.localaddr.Store("")
+			h.status.Store(END)
+		}
+		h.Unlock()
 	}()
-	log.I("svchttp: %s started %s", h.ID(), h.GetAddr())
+	log.I("svchttp: %s started %s", h.ID(), h.GetLocalAddr())
 	return nil
 }
 
 func (h *httpx) Stop() error {
-	err := h.svc.Close()
-	// err := h.svc.Shutdown(context.Background())
-	h.status.Store(END)
-	log.I("svchttp: %s stopped; err? %v", h.ID(), err)
+	return h.stop(true)
+}
+
+func (h *httpx) stop(perma bool) error {
+	h.Lock()
+	if !perma && h.status.Load() == END {
+		h.Unlock()
+		return errServerEnd
+	}
+	h.runid.Add(1)
+	h.localaddr.Store("")
+
+	svc := h.svc
+	if perma {
+		h.status.Store(END)
+	} else {
+		h.status.Store(SUP)
+		h.svc = &http.Server{Addr: h.host, Handler: h.ProxyHttpServer, ReadHeaderTimeout: 10 * time.Second}
+	}
+	h.Unlock()
+
+	err := svc.Close()
+	if h.Tr != nil {
+		h.Tr.CloseIdleConnections()
+	}
+	log.I("svchttp: %s stopped, perma? %t; err? %v", h.ID(), perma, err)
 	return err
 }
 
 func (h *httpx) Refresh() error {
-	err1 := h.Stop()
+	err1 := h.stop(false)
+	if err1 != nil {
+		if !errors.Is(err1, errServerEnd) {
+			h.status.Store(END)
+		}
+		return err1
+	}
 	time.Sleep(3 * time.Second) // arbitrary wait
 	err2 := h.Start()
 
 	log.I("svchttp: %s refreshed; errs? %v; %v", h.ID(), err1, err2)
 
-	if err2 != nil {
-		return err2
+	return err2
+}
+
+func (h *httpx) candial() error {
+	if h.Status() == END {
+		return errServerEnd
 	}
-	return err1
+	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+		switch px.Status() {
+		case ipn.END:
+			return errProxyEnd
+		case ipn.TPU:
+			return errProxyPaused
+		}
+	}
+	return nil
 }
 
 func (h *httpx) pid() (x string) {
@@ -357,6 +545,10 @@ func (h *httpx) GetAddr() string {
 		return px.GetAddr()
 	}
 	return h.host
+}
+
+func (h *httpx) GetLocalAddr() string {
+	return h.localaddr.Load()
 }
 
 func (h *httpx) Status() int32 {

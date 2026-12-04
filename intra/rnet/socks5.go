@@ -8,6 +8,7 @@ package rnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"github.com/celzero/firestack/intra/ipn"
 	"github.com/celzero/firestack/intra/log"
 	"github.com/celzero/firestack/intra/protect"
+	"github.com/txthinking/runnergroup"
 	tx "github.com/txthinking/socks5"
 )
 
@@ -28,11 +30,11 @@ var _ tx.Handler = (*socks5)(nil)
 
 type socks5 struct {
 	*tx.Server
-	sync.Mutex // protects tx.Dial
+	sync.Mutex // protects listener fields
 
 	id       string
 	url      string
-	outbound *protect.RDial
+	outbound protect.RDialer
 	hdl      *socks5handler
 	listener ServerListener
 	queue    queueFn
@@ -44,7 +46,11 @@ type socks5 struct {
 
 	// mutable fields below
 
-	status atomic.Int32 // SOK, SKO, END
+	localaddr   core.MutexValue[string]
+	tcpListener *net.TCPListener
+	udpListener *net.UDPConn
+	runid       atomic.Uint64
+	status      atomic.Int32 // SOK, SKO, END
 }
 
 type socks5handler struct {
@@ -72,21 +78,17 @@ func newSocks5Server(id, x string, ctl protect.Controller, listener ServerListen
 
 	ctx, done := context.WithCancel(context.Background())
 	dialer := protect.MakeNsRDial(id, ctx, ctl)
-	// tx.DialTCP and tx.DialUDP may already been set by ipn.sock5
-	tx.DialTCP = func(n string, _, d string) (net.Conn, error) {
-		return dialer.Dial(n, d)
-	}
-	// todo: support connecting from src
-	tx.DialUDP = func(n string, _, d string) (net.Conn, error) {
-		return dialer.Dial(n, d)
-	}
 
 	// unused in our case; usage: github.com/txthinking/brook/issues/988
 	remoteip := ""
-	server, _ := tx.NewClassicServer(host, remoteip, usr, pwd, tcptimeoutsec, udptimeoutsec)
+	server, err := tx.NewClassicServer(host, remoteip, usr, pwd, tcptimeoutsec, udptimeoutsec)
+	if err != nil {
+		done()
+		return nil, err
+	}
 
 	hasauth := len(usr) > 0 || len(pwd) > 0
-	log.I("svcsocks5: new %s listening at %s; auth?", id, host, hasauth)
+	log.I("svcsocks5: new %s listening at %s; auth? %t", id, host, hasauth)
 	s := &socks5{
 		Server:    server,
 		id:        id,
@@ -98,7 +100,7 @@ func newSocks5Server(id, x string, ctl protect.Controller, listener ServerListen
 		summaries: make(map[*tx.UDPExchange]*ServerSummary),
 		done:      done,
 	}
-	s.status.Store(SOK)
+	s.status.Store(SUP)
 	return s, nil
 }
 
@@ -108,70 +110,190 @@ func (h *socks5) Hop(p x.Proxy) error {
 		return errServerEnd
 	}
 
-	var dialer protect.RDialer = h.outbound
 	if p == nil || core.IsNil(p) {
 		h.hdl.px.Store(nil) // clear
-		// dialer = h.rdial
 	} else if pp, ok := p.(ipn.Proxy); ok {
 		h.hdl.px.Store(pp)
-		dialer = pp.Dialer()
 	} else {
 		log.E("svcsocks5: hop: %s; failed: %T not ipn.Proxy", h.ID(), p)
 		return errNotProxy
 	}
 	log.D("svcsocks5: hop: %s over proxy? %t via %s", h.ID(), p != nil, h.GetAddr())
 
-	h.swap(dialer)
 	return nil
-}
-
-func (h *socks5) swap(rd protect.RDialer) {
-	h.Lock()
-	defer h.Unlock()
-	// todo: var tx.DialTCP/tx.DialUDP (reads) not synchronized
-	// tx.DialTCP and tx.DialUDP may already been set by ipn.sock5
-	tx.DialTCP = func(n string, _, d string) (net.Conn, error) {
-		return rd.Dial(n, d)
-	}
-	// todo: support connecting from src
-	tx.DialUDP = func(n string, _, d string) (net.Conn, error) {
-		return rd.Dial(n, d)
-	}
 }
 
 func (h *socks5) Start() error {
-	if h.status.Load() != END {
+	if h.status.Load() != SUP {
 		return errSvcRunning
 	}
+
+	h.localaddr.Store("")
+	h.Lock()
+	srv := h.Server
+	h.Unlock()
+	if err := h.listen(srv); err != nil {
+		h.localaddr.Store("")
+		h.status.Store(END)
+		return err
+	}
+
+	runid := h.runid.Add(1)
 	h.status.Store(SOK)
 	go func() {
-		err := h.Server.ListenAndServe(h)
+		err := srv.RunnerGroup.Wait()
 		log.I("svcsocks5: %s exited; err? %v", h.ID(), err)
-		h.status.Store(END)
+		if h.runid.Load() == runid {
+			h.localaddr.Store("")
+			h.status.Store(END)
+		}
 	}()
-	log.I("svcsocks5: %s started %s", h.ID(), h.GetAddr())
+	log.I("svcsocks5: %s started %s", h.ID(), h.GetLocalAddr())
 	return nil
 }
 
+func (h *socks5) listen(srv *tx.Server) error {
+	tcpAddr, err := net.ResolveTCPAddr("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	tcpListener, err := net.ListenTCP("tcp", tcpAddr)
+	if err != nil {
+		return err
+	}
+
+	bound := tcpListener.Addr().(*net.TCPAddr)
+	udpAddr := &net.UDPAddr{IP: bound.IP, Port: bound.Port, Zone: bound.Zone}
+	udpListener, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		clos(tcpListener)
+		return err
+	}
+
+	srv.Handle = h
+	srv.UDPConn = udpListener
+	srv.ServerAddr = udpListener.LocalAddr()
+	h.Lock()
+	h.tcpListener = tcpListener
+	h.udpListener = udpListener
+	h.Unlock()
+	h.localaddr.Store(tcpListener.Addr().String())
+	srv.RunnerGroup.Add(&runnergroup.Runner{
+		Start: func() error {
+			for {
+				conn, err := tcpListener.AcceptTCP()
+				if err != nil {
+					return err
+				}
+				go h.accept(srv, conn)
+			}
+		},
+		Stop: tcpListener.Close,
+	})
+	srv.RunnerGroup.Add(&runnergroup.Runner{
+		Start: func() error {
+			for {
+				buf := make([]byte, 65507)
+				n, addr, err := udpListener.ReadFromUDP(buf)
+				if err != nil {
+					return err
+				}
+				go h.receiveUDP(srv, addr, buf[:n])
+			}
+		},
+		Stop: udpListener.Close,
+	})
+	return nil
+}
+
+func (h *socks5) accept(srv *tx.Server, conn *net.TCPConn) {
+	defer clos(conn)
+	if err := srv.Negotiate(conn); err != nil {
+		log.W("svcsocks5: negotiate: %v", err)
+		return
+	}
+	req, err := srv.GetRequest(conn)
+	if err != nil {
+		log.W("svcsocks5: request: %v", err)
+		return
+	}
+	if err := srv.Handle.TCPHandle(srv, conn, req); err != nil {
+		log.W("svcsocks5: tcp: %v", err)
+	}
+}
+
+func (h *socks5) receiveUDP(srv *tx.Server, addr *net.UDPAddr, payload []byte) {
+	pkt, err := tx.NewDatagramFromBytes(payload)
+	if err != nil {
+		log.W("svcsocks5: udp: parse: %v", err)
+		return
+	}
+	if pkt.Frag != 0 {
+		return
+	}
+	if err := srv.Handle.UDPHandle(srv, addr, pkt); err != nil {
+		log.W("svcsocks5: udp: %v", err)
+	}
+}
+
 func (h *socks5) Stop() error {
-	err := h.Server.Shutdown()
-	h.status.Store(END)
-	h.done()
-	log.I("svcsocks5: %s stopped; err? %v", h.ID(), err)
+	return h.stop(true)
+}
+
+func (h *socks5) stop(perma bool) error {
+	h.runid.Add(1)
+	h.localaddr.Store("")
+
+	h.Lock()
+	srv := h.Server
+	tcpListener := h.tcpListener
+	udpListener := h.udpListener
+	h.tcpListener = nil
+	h.udpListener = nil
+	h.Unlock()
+
+	var closeErr error
+	if tcpListener != nil {
+		if err := tcpListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = core.JoinErr(closeErr, err)
+		}
+	}
+	if udpListener != nil {
+		if err := udpListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = core.JoinErr(closeErr, err)
+		}
+	}
+	err := closeErr
+	if perma {
+		h.status.Store(END)
+		h.done()
+	} else {
+		fresh, recreateErr := tx.NewClassicServer(srv.Addr, "", srv.UserName, srv.Password, srv.TCPTimeout, srv.UDPTimeout)
+		if recreateErr != nil {
+			h.status.Store(END)
+			return core.JoinErr(err, recreateErr)
+		}
+		h.Lock()
+		h.Server = fresh
+		h.Unlock()
+	}
+	log.I("svcsocks5: %s stopped, perma? %t; err? %v", h.ID(), perma, err)
 	return err
 }
 
 func (h *socks5) Refresh() error {
-	err1 := h.Stop()
+	err1 := h.stop(false)
+	if err1 != nil {
+		h.status.Store(END)
+		return err1
+	}
 	time.Sleep(3 * time.Second) // arbitrary wait
+	h.status.Store(SUP)         // state transition
 	err2 := h.Start()
 
 	log.I("svcsocks5: %s refreshed; errs? %v; %v", h.ID(), err1, err2)
 
-	if err2 != nil {
-		return err2
-	}
-	return err1
+	return err2
 }
 
 func (h *socks5) ID() string {
@@ -183,6 +305,10 @@ func (h *socks5) GetAddr() string {
 		return px.GetAddr()
 	}
 	return h.url
+}
+
+func (h *socks5) GetLocalAddr() string {
+	return h.localaddr.Load()
 }
 
 func (h *socks5) Status() int32 {
@@ -243,18 +369,19 @@ func (h *socks5) route(network, src, dst string) *x.Tab {
 }
 
 func (h *socks5) candial() error {
-	if h.Status() != END {
-		return errProxyEnd // no
+	if h.Status() == END {
+		return errProxyEnd // this transport has ended
 	}
 	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
 		st := px.Status()
-		if st == ipn.END {
-			return errProxyEnd // no
-		} else if st == ipn.TPU {
-			return errProxyPaused // no
+		switch st {
+		case ipn.END:
+			return errProxyEnd // proxy has ended
+		case ipn.TPU:
+			return errProxyPaused // proxy is paused
 		} // fallthrough
 	}
-	return nil // yes
+	return nil // ok
 }
 
 func (h *socks5) setDeadline(c net.Conn, secs int) error {
@@ -308,7 +435,7 @@ func (h *socks5) pipe(r, w net.Conn, finch chan<- pipefin) {
 func (h *socks5) tcphandle(s *tx.Server, ingress *net.TCPConn, r *tx.Request) (err error) {
 	if r.Cmd == tx.CmdConnect {
 		var cid string
-		var egress *net.TCPConn
+		var egress net.Conn
 		cid, egress, err = h.Connect(r, ingress)
 		ssu := serverSummary(h.Type(), h.ID(), h.pid(), cid)
 		defer func() {
@@ -425,17 +552,15 @@ func (h *socks5) udphandle(s *tx.Server, addr *net.UDPAddr, pkt *tx.Datagram) (e
 	log.D4(svcid(ssu), "svcsocks5: udp: %s; dst %s", cid, dst)
 	cid, uc, err := h.dial("udp", src, dst)
 	if err != nil {
+		if uc != nil {
+			clos(uc)
+		}
 		return err
-	}
-
-	rc, ok := uc.(*net.UDPConn)
-	if !ok {
-		return errNotUdp
 	}
 
 	egress = &tx.UDPExchange{
 		ClientAddr: addr, // same as src
-		RemoteConn: rc,
+		RemoteConn: uc,
 	}
 
 	h.setSummary(egress, ssu)
@@ -503,7 +628,7 @@ func (h *socks5) udphandle(s *tx.Server, addr *net.UDPAddr, pkt *tx.Datagram) (e
 	return nil
 }
 
-func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc *net.TCPConn, err error) {
+func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc net.Conn, err error) {
 	log.D("svcsocks5: tcp: %s; dial", h.ID(), r.Address())
 	raddr := w.RemoteAddr()
 	if raddr == nil {
@@ -513,12 +638,18 @@ func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc *net.TCP
 		return
 	}
 
-	var tc net.Conn // egress
-	cid, tc, err = h.dial("tcp", raddr.String(), r.Address())
+	cid, rc, err = h.dial("tcp", raddr.String(), r.Address())
+	connected := false
+	defer func() {
+		if !connected && rc != nil {
+			clos(rc)
+		}
+	}()
 	if err != nil {
 		h.status.Store(SKO)
 
 		log.W4(cid, "svcsocks5: tcp: %s; dial remote %s; err: %v", cid, r.Address(), err)
+		dialerr := err
 		var p *tx.Reply
 		if r.Atyp == tx.ATYPIPv4 || r.Atyp == tx.ATYPDomain {
 			p = tx.NewReply(tx.RepHostUnreachable, tx.ATYPIPv4, []byte{0x00, 0x00, 0x00, 0x00}, []byte{0x00, 0x00})
@@ -529,16 +660,10 @@ func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc *net.TCP
 			log.E4(cid, "svcsocks5: tcp: %s; write-to remote %s; err: %v", cid, r.Address(), err)
 			return
 		}
+		err = dialerr
 		return
 	}
 
-	var ok bool
-	rc, ok = tc.(*net.TCPConn)
-	if !ok {
-		h.status.Store(SKO)
-		err = errNotTcp
-		return
-	}
 	laddr := rc.LocalAddr()
 	if laddr == nil {
 		log.W4(cid, "svcsocks5: tcp: %s; err no local addr", cid, laddr)
@@ -569,6 +694,7 @@ func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc *net.TCP
 		log.E4(cid, "svcsocks5: tcp: %s; write-to remote %s; err: %v", cid, r.Address(), err)
 		return
 	}
+	connected = true
 	return
 }
 

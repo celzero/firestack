@@ -39,8 +39,10 @@ type Server interface {
 	Start() error
 	// Type returns the type of the server.
 	Type() string
-	// Addr returns the address of the server.
+	// Addr returns the remote address of the server.
 	GetAddr() string
+	// LocalAddr returns the local address of the listener.
+	GetLocalAddr() string
 	// Status returns the status of the server.
 	Status() int32
 	// Stop stops the server.

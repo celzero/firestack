@@ -41,9 +41,7 @@ const (
 var (
 	errNoServer    = errors.New("svc: no such server")
 	errNilServer   = errors.New("svc: nil server")
-	errSvcRunning  = errors.New("svc: service is running")
-	errNotUdp      = errors.New("svc: not udp conn")
-	errNotTcp      = errors.New("svc: not tcp conn")
+	errSvcRunning  = errors.New("svc: cannot restart; service running or ended")
 	errNoAddr      = errors.New("svc: no address")
 	errServerEnd   = errors.New("svc: server stopped")
 	errProxyEnd    = errors.New("svc: proxy stopped")
@@ -120,12 +118,9 @@ func (s *services) AddServer(typ, id, url string) (svc x.Server, err error) {
 	s.servers[id] = svc
 	s.Unlock()
 
-	// if the server has a namesake proxy, bridge them
-	err = s.Bridge(id, id)
+	log.I("svc: add: %s > %s", id, url)
 
-	log.I("svc: add: %s > %s; err? %v", id, url, err)
-
-	return svc, err
+	return svc, nil
 }
 
 func (s *services) Bridge(serverid, proxyid string) (err error) {
