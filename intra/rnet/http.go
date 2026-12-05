@@ -8,10 +8,17 @@ package rnet
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,14 +36,16 @@ import (
 )
 
 type httpx struct {
-	id       string
-	host     string
-	dialer   *net.Dialer
-	svc      *http.Server
-	hdl      *httpxhandle
-	listener ServerListener
-	queue    queueFn
-	usetls   bool
+	id        string
+	host      string
+	dialer    *net.Dialer
+	refreshMu sync.Mutex
+	svc       *http.Server
+	hdl       *httpxhandle
+	listener  ServerListener
+	queue     queueFn
+	usetls    bool
+	tlsConfig *tls.Config
 
 	// mutable fields below
 	sync.Mutex // protects lifecycle state and svc
@@ -74,9 +83,11 @@ func newHttpServer(id, x string, ctl protect.Controller, listener ServerListener
 	hproxy := tx.NewProxyHttpServer()
 	hproxy.Logger = log.Glogger
 	hproxy.Tr = &http.Transport{
-		ForceAttemptHTTP2:     true,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
 	}
 	// todo: dial to connect endpoint as defined by the underlying network or the OS
 	hproxy.ConnectDial = nil
@@ -84,6 +95,27 @@ func newHttpServer(id, x string, ctl protect.Controller, listener ServerListener
 
 	svc := &http.Server{Addr: host, Handler: hproxy, ReadHeaderTimeout: 10 * time.Second}
 	usetls := u.Scheme == "https"
+	var tlsConfig *tls.Config
+	if usetls {
+		certFile := u.Query().Get("cert")
+		keyFile := u.Query().Get("key")
+		if (certFile == "") != (keyFile == "") {
+			return nil, errInvalidTLSCert
+		}
+		if certFile != "" {
+			certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+			if err != nil {
+				return nil, core.OneErr(err, errInvalidTLSCert)
+			}
+			tlsConfig = &tls.Config{
+				Certificates: []tls.Certificate{certificate},
+				MinVersion:   tls.VersionTLS12,
+				NextProtos:   []string{"http/1.1"},
+			}
+		} else if tlsConfig, err = newProxyTLSConfig(host); err != nil {
+			return nil, core.OneErr(err, errInvalidTLSCert)
+		}
+	}
 	hasauth := len(usr) > 0 || len(pwd) > 0
 	if hasauth {
 		// todo: listener with summary and route
@@ -102,6 +134,7 @@ func newHttpServer(id, x string, ctl protect.Controller, listener ServerListener
 		svc:             svc,
 		listener:        listener,
 		queue:           q,
+		tlsConfig:       tlsConfig,
 	}
 	hx.status.Store(SUP)
 	hproxy.Tr.DialContext = hx.dial
@@ -180,8 +213,17 @@ func (h *httpx) route(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http
 	}
 	src := req.RemoteAddr
 	dst := req.Host
-	if req.URL != nil && req.URL.Host != "" {
-		dst = req.URL.Host
+	port := "80"
+	if req.URL != nil {
+		if req.URL.Host != "" {
+			dst = req.URL.Host
+		}
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			port = "443"
+		}
+	}
+	if normalized, ok := normalizeHostPort(dst, port); ok {
+		dst = normalized
 	}
 	sid := h.id
 	pid := h.pid()
@@ -282,26 +324,28 @@ func (h *httpx) summarize(res *http.Response, ctx *tx.ProxyCtx) *http.Response {
 	return res
 }
 
-func normalizeConnectHost(host string) (string, bool) {
+func normalizeHostPort(host, defaultPort string) (string, bool) {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return "", false
 	}
-	addr, port, err := net.SplitHostPort(host)
-	if err != nil {
-		// Default missing port only for bare hosts (no colon) or bare IPv6 addresses.
-		if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+	if addr, port, err := net.SplitHostPort(host); err == nil {
+		if addr == "" || port == "" {
 			return "", false
 		}
-		addr, port = host, "80"
+		return net.JoinHostPort(addr, port), true
 	}
-	if addr == "" {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
+	if strings.Contains(host, ":") && net.ParseIP(host) == nil {
 		return "", false
 	}
-	if port == "" {
-		port = "80"
-	}
-	return net.JoinHostPort(addr, port), true
+	return net.JoinHostPort(host, defaultPort), true
+}
+
+func normalizeConnectHost(host string) (string, bool) {
+	return normalizeHostPort(host, "80")
 }
 
 func (h *httpx) routeConnect(host string, ctx *tx.ProxyCtx) (*tx.ConnectAction, string) {
@@ -452,6 +496,65 @@ func (c *idleReadConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+func newProxyTLSConfig(listener string) (*tls.Config, error) {
+	ca := tx.GoproxyCa.Leaf
+	if ca == nil {
+		parsed, err := x509.ParseCertificate(tx.GoproxyCa.Certificate[0])
+		if err != nil {
+			return nil, err
+		}
+		ca = parsed
+	}
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "Firestack HTTP Proxy"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(300 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	configuredHost, _, splitErr := net.SplitHostPort(listener)
+	if splitErr != nil {
+		configuredHost = listener
+	}
+	configuredHost = strings.Trim(configuredHost, "[]")
+	if ip := net.ParseIP(configuredHost); ip != nil {
+		template.IPAddresses = append(template.IPAddresses, ip)
+	} else if configuredHost != "" {
+		template.DNSNames = append(template.DNSNames, configuredHost)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, ca, &privateKey.PublicKey, tx.GoproxyCa.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	certificate := tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  privateKey,
+		Leaf:        leaf,
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"http/1.1"},
+	}, nil
+}
+
 func (h *httpx) Hop(p x.Proxy) error {
 	if h.status.Load() == END {
 		log.D("svchttp: hop: %s not running", h.ID())
@@ -461,6 +564,10 @@ func (h *httpx) Hop(p x.Proxy) error {
 	if p == nil || core.IsNil(p) {
 		h.hdl.px.Store(nil) // clear
 	} else if pp, ok := p.(ipn.Proxy); ok {
+		dialer := pp.Dialer()
+		if dialer == nil || core.IsNil(dialer) {
+			return errNotProxy
+		}
 		h.hdl.px.Store(pp)
 	} else {
 		log.E("svchttp: hop: %s; failed: %T not ipn.Proxy", h.ID(), p)
@@ -481,7 +588,11 @@ func (h *httpx) dial(ctx context.Context, network, addr string) (net.Conn, error
 		return nil, err
 	}
 	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
-		return px.Dialer().Dial(network, addr)
+		dialer := px.Dialer()
+		if dialer == nil || core.IsNil(dialer) {
+			return nil, errNotProxy
+		}
+		return dialer.Dial(network, addr)
 	}
 	return h.dialer.DialContext(ctx, network, addr)
 }
@@ -498,10 +609,9 @@ func (h *httpx) Start() error {
 		return errSvcRunning
 	}
 	h.localaddr.Store("")
-	if h.usetls {
+	if h.usetls && h.tlsConfig == nil {
 		h.status.Store(END)
-		log.E("svchttp: %s cannot start; tls is unimplemented", h.ID())
-		return errors.ErrUnsupported
+		return errInvalidTLSCert
 	}
 
 	svc := h.svc
@@ -511,11 +621,15 @@ func (h *httpx) Start() error {
 		return err
 	}
 
+	serveListener := ln
+	if h.usetls {
+		serveListener = tls.NewListener(ln, h.tlsConfig.Clone())
+	}
 	runid := h.runid.Add(1)
 	h.localaddr.Store(ln.Addr().String())
 	h.status.Store(SOK)
 	go func() {
-		err := svc.Serve(ln)
+		err := svc.Serve(serveListener)
 		log.I("svchttp: %s exited; err? %v", h.ID(), err)
 		h.Lock()
 		if h.runid.Load() == runid {
@@ -534,9 +648,16 @@ func (h *httpx) Stop() error {
 
 func (h *httpx) stop(perma bool) error {
 	h.Lock()
-	if !perma && h.status.Load() == END {
-		h.Unlock()
-		return errServerEnd
+	if !perma {
+		switch h.status.Load() {
+		case END:
+			h.Unlock()
+			return errServerEnd
+		case SOK, SKO:
+		default:
+			h.Unlock()
+			return errSvcRunning
+		}
 	}
 	h.runid.Add(1)
 	h.localaddr.Store("")
@@ -559,10 +680,15 @@ func (h *httpx) stop(perma bool) error {
 }
 
 func (h *httpx) Refresh() error {
+	h.refreshMu.Lock()
+	defer h.refreshMu.Unlock()
+
 	err1 := h.stop(false)
 	if err1 != nil {
-		if !errors.Is(err1, errServerEnd) {
+		if !errors.Is(err1, errServerEnd) && !errors.Is(err1, errSvcRunning) {
+			h.Lock()
 			h.status.Store(END)
+			h.Unlock()
 		}
 		return err1
 	}
@@ -575,7 +701,10 @@ func (h *httpx) Refresh() error {
 }
 
 func (h *httpx) candial() error {
-	if h.Status() == END {
+	switch h.Status() {
+	case END:
+		return errServerEnd
+	case SUP:
 		return errServerEnd
 	}
 	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {

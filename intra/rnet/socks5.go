@@ -48,6 +48,7 @@ type udpDialCall struct {
 type socks5 struct {
 	*tx.Server
 	sync.Mutex // protects lifecycle state, Server, and listener fields
+	refreshMu  sync.Mutex
 
 	id       string
 	url      string
@@ -140,6 +141,10 @@ func (h *socks5) Hop(p x.Proxy) error {
 	if p == nil || core.IsNil(p) {
 		h.hdl.px.Store(nil) // clear
 	} else if pp, ok := p.(ipn.Proxy); ok {
+		dialer := pp.Dialer()
+		if dialer == nil || core.IsNil(dialer) {
+			return errNotProxy
+		}
 		h.hdl.px.Store(pp)
 	} else {
 		log.E("svcsocks5: hop: %s; failed: %T not ipn.Proxy", h.ID(), p)
@@ -327,9 +332,16 @@ func (h *socks5) Stop() error {
 
 func (h *socks5) stop(perma bool) error {
 	h.Lock()
-	if !perma && h.status.Load() == END {
-		h.Unlock()
-		return errServerEnd
+	if !perma {
+		switch h.status.Load() {
+		case END:
+			h.Unlock()
+			return errServerEnd
+		case SOK, SKO:
+		default:
+			h.Unlock()
+			return errSvcRunning
+		}
 	}
 	srv := h.Server
 	var fresh *tx.Server
@@ -354,6 +366,15 @@ func (h *socks5) stop(perma bool) error {
 	}
 	h.Unlock()
 
+	h.udpmu.Lock()
+	for _, item := range srv.UDPExchanges.Items() {
+		if exchange, ok := item.Object.(*tx.UDPExchange); ok {
+			clos(exchange.RemoteConn)
+		}
+	}
+	srv.UDPExchanges.Flush()
+	h.udpmu.Unlock()
+
 	var closeErr error
 	if tcpListener != nil {
 		if err := tcpListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -374,9 +395,12 @@ func (h *socks5) stop(perma bool) error {
 }
 
 func (h *socks5) Refresh() error {
+	h.refreshMu.Lock()
+	defer h.refreshMu.Unlock()
+
 	err1 := h.stop(false)
 	if err1 != nil {
-		if !errors.Is(err1, errServerEnd) {
+		if !errors.Is(err1, errServerEnd) && !errors.Is(err1, errSvcRunning) {
 			h.Lock()
 			h.status.Store(END)
 			h.Unlock()
@@ -461,7 +485,11 @@ func (h *socks5) dial(network, src, dst string) (cid string, conn net.Conn, err 
 		return
 	}
 	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
-		conn, err = px.Dialer().Dial(network, dst)
+		dialer := px.Dialer()
+		if dialer == nil || core.IsNil(dialer) {
+			return cid, nil, errNotProxy
+		}
+		conn, err = dialer.Dial(network, dst)
 	} else {
 		conn, err = h.outbound.Dial(network, dst)
 	}
@@ -480,8 +508,11 @@ func (h *socks5) route(network, src, dst string) *x.Tab {
 }
 
 func (h *socks5) candial() error {
-	if h.Status() == END {
-		return errProxyEnd // this transport has ended
+	switch h.Status() {
+	case END:
+		return errProxyEnd
+	case SUP:
+		return errServerEnd
 	}
 	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
 		st := px.Status()
@@ -500,6 +531,13 @@ func (h *socks5) setReadDeadline(c net.Conn, secs int) error {
 		return nil
 	}
 	return c.SetReadDeadline(time.Now().Add(time.Duration(secs) * time.Second))
+}
+
+func (h *socks5) setWriteDeadline(c net.Conn, secs int) error {
+	if secs == 0 { // no op
+		return nil
+	}
+	return c.SetWriteDeadline(time.Now().Add(time.Duration(secs) * time.Second))
 }
 
 type pipefin struct {
@@ -665,6 +703,9 @@ func (h *socks5) udphandle(s *tx.Server, addr *net.UDPAddr, pkt *tx.Datagram) (e
 		case _, ok := <-ch:
 			return fmt.Errorf("udp addr %s not associated with tcp; ch ok? %t", src, ok)
 		default:
+			if werr := h.setWriteDeadline(egress.RemoteConn, s.UDPTimeout); werr != nil {
+				return werr
+			}
 			// writing to egress conn
 			n, werr := egress.RemoteConn.Write(data)
 			if us != nil {
@@ -709,11 +750,16 @@ func (h *socks5) udphandle(s *tx.Server, addr *net.UDPAddr, pkt *tx.Datagram) (e
 			h.udpDialing = make(map[udpDialKey]*udpDialCall)
 		}
 		h.udpDialing[key] = call
+		runid := h.runid.Load()
 		h.udpmu.Unlock()
 
 		egress, us, dialCID, openErr := h.openUDPExchange(src, dst, addr, pkt.Data, send)
 
 		h.udpmu.Lock()
+		if openErr == nil && (h.runid.Load() != runid || h.Status() != SOK && h.Status() != SKO) {
+			clos(egress.RemoteConn)
+			openErr = errServerEnd
+		}
 		call.err = openErr
 		if openErr == nil {
 			s.UDPExchanges.Set(tuple4, egress, -1)

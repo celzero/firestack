@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -39,16 +40,17 @@ const (
 )
 
 var (
-	errNoServer    = errors.New("svc: no such server")
-	errNilServer   = errors.New("svc: nil server")
-	errSvcRunning  = errors.New("svc: cannot restart; service running or ended")
-	errNoAddr      = errors.New("svc: no address")
-	errServerEnd   = errors.New("svc: server stopped")
-	errProxyEnd    = errors.New("svc: proxy stopped")
-	errProxyPaused = errors.New("svc: proxy paused")
-	errNotProxy    = errors.New("svc: not a proxy")
-	errBlocked     = errors.New("svc: blocked")
-	errInvalidAuth = errors.New("svc: invalid auth credentials")
+	errNoServer       = errors.New("svc: no such server")
+	errNilServer      = errors.New("svc: nil server")
+	errSvcRunning     = errors.New("svc: cannot restart; service running or ended")
+	errNoAddr         = errors.New("svc: no address")
+	errServerEnd      = errors.New("svc: server stopped")
+	errProxyEnd       = errors.New("svc: proxy stopped")
+	errProxyPaused    = errors.New("svc: proxy paused")
+	errNotProxy       = errors.New("svc: not a proxy")
+	errBlocked        = errors.New("svc: blocked")
+	errInvalidAuth    = errors.New("svc: invalid auth credentials")
+	errInvalidTLSCert = errors.New("svc: invalid tls certificate")
 
 	udptimeoutsec = 5 * 60                    // 5m
 	tcptimeoutsec = (2 * 60 * 60) + (40 * 60) // 2h40m
@@ -142,10 +144,16 @@ func (s *services) Bridge(serverid, proxyid string) (err error) {
 		return
 	}
 
+	if s.proxies == nil || core.IsNil(s.proxies) {
+		return errNotProxy
+	}
 	px, err := s.proxies.ProxyFor(proxyid)
 	if err != nil {
 		log.W("svc: bridge: no proxy %s for %s; err? %v", proxyid, serverid, err)
 		return
+	}
+	if px == nil || core.IsNil(px) {
+		return errNotProxy
 	}
 
 	svcstr := fmt.Sprintf("%s/%s [%d] at %s", serverid, svc.Type(), svc.Status(), svc.GetAddr())
@@ -185,21 +193,23 @@ func (s *services) GetServer(id string) (x.Server, error) {
 
 func (s *services) stopServers() {
 	s.Lock()
-	defer s.Unlock()
+	servers := s.servers
+	s.servers = make(map[string]Server)
+	s.Unlock()
 
-	n := len(s.servers)
-	for _, svc := range s.servers {
+	for _, svc := range servers {
 		_ = svc.Stop()
 	}
-	log.I("svc: stopped servers: %d", n)
+	log.I("svc: stopped servers: %d", len(servers))
 }
 
 func (s *services) RefreshServers() string {
-	s.Lock()
-	defer s.Unlock()
+	s.RLock()
+	servers := maps.Values(s.servers)
+	s.RUnlock()
 
 	var csv string
-	for _, svc := range s.servers {
+	for svc := range servers {
 		sid := svc.ID()
 		if err := svc.Refresh(); err != nil {
 			log.W("svc: refresh %s; err: %v", sid, err)
@@ -216,10 +226,6 @@ func (s *services) RefreshServers() string {
 
 func (s *services) RemoveAll() {
 	s.stopServers()
-
-	s.Lock()
-	clear(s.servers)
-	s.Unlock()
 }
 
 // queueSummary queues a server summary to be sent to the listener; thread-safe.
