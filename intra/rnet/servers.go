@@ -22,7 +22,8 @@ import (
 )
 
 const (
-	smmchSize = 256 // some comfortably high number
+	smmchSize                = 256 // some comfortably high number
+	refreshCooldownThreshold = 2500 * time.Millisecond
 )
 
 const (
@@ -40,17 +41,18 @@ const (
 )
 
 var (
-	errNoServer       = errors.New("svc: no such server")
-	errNilServer      = errors.New("svc: nil server")
-	errSvcRunning     = errors.New("svc: cannot restart; service running or ended")
-	errNoAddr         = errors.New("svc: no address")
-	errServerEnd      = errors.New("svc: server stopped")
-	errProxyEnd       = errors.New("svc: proxy stopped")
-	errProxyPaused    = errors.New("svc: proxy paused")
-	errNotProxy       = errors.New("svc: not a proxy")
-	errBlocked        = errors.New("svc: blocked")
-	errInvalidAuth    = errors.New("svc: invalid auth credentials")
-	errInvalidTLSCert = errors.New("svc: invalid tls certificate")
+	errNoServer          = errors.New("svc: no such server")
+	errNilServer         = errors.New("svc: nil server")
+	errSvcRunning        = errors.New("svc: cannot restart; service running or ended")
+	errNoAddr            = errors.New("svc: no address")
+	errServerEnd         = errors.New("svc: server stopped")
+	errProxyEnd          = errors.New("svc: proxy stopped")
+	errProxyPaused       = errors.New("svc: proxy paused")
+	errNotProxy          = errors.New("svc: not a proxy")
+	errBlocked           = errors.New("svc: blocked")
+	errInvalidAuth       = errors.New("svc: invalid auth credentials")
+	errInvalidTLSCert    = errors.New("svc: invalid tls certificate")
+	errRecentlyRefreshed = errors.New("svc: recently refreshed")
 
 	udptimeoutsec = 5 * 60                    // 5m
 	tcptimeoutsec = (2 * 60 * 60) + (40 * 60) // 2h40m
@@ -156,8 +158,8 @@ func (s *services) Bridge(serverid, proxyid string) (err error) {
 		return errNotProxy
 	}
 
-	svcstr := fmt.Sprintf("%s/%s [%d] at %s", serverid, svc.Type(), svc.Status(), svc.GetAddr())
-	pxstr := fmt.Sprintf("%s/%s [%d] at %s", proxyid, px.Type(), px.Status(), px.GetAddr())
+	svcstr := fmt.Sprintf("%s/%s (%d) at %s", serverid, svc.Type(), svc.Status(), svc.GetLocalAddr())
+	pxstr := fmt.Sprintf("%s/%s (%d) at %s", proxyid, px.Type(), px.Status(), px.GetAddr())
 
 	err = svc.Hop(px)
 

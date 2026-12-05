@@ -88,7 +88,7 @@ type ServerSummary struct {
 // ServerListener receives Server events.
 type ServerListener interface {
 	// SvcRoute decides how to forward an incoming connection over service (sid).
-	SvcRoute(sid, pid, network, sipport, dipport string) *Tab
+	SvcRoute(sid, pid, cid, network, sipport, dipport string) *Tab
 	// OnSvcComplete reports summary after a connection closes.
 	OnSvcComplete(*ServerSummary)
 }

@@ -47,8 +47,9 @@ type udpDialCall struct {
 
 type socks5 struct {
 	*tx.Server
-	sync.Mutex // protects lifecycle state, Server, and listener fields
-	refreshMu  sync.Mutex
+	sync.Mutex  // protects lifecycle state, Server, and listener fields
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
 
 	id       string
 	url      string
@@ -150,7 +151,7 @@ func (h *socks5) Hop(p x.Proxy) error {
 		log.E("svcsocks5: hop: %s; failed: %T not ipn.Proxy", h.ID(), p)
 		return errNotProxy
 	}
-	log.D("svcsocks5: hop: %s over proxy? %t via %s", h.ID(), p != nil, h.GetAddr())
+	log.D("svcsocks5: hop: %s over proxy? %t via %s", h.ID(), p != nil, h.GetLocalAddr())
 
 	return nil
 }
@@ -398,6 +399,11 @@ func (h *socks5) Refresh() error {
 	h.refreshMu.Lock()
 	defer h.refreshMu.Unlock()
 
+	if since := time.Since(h.lastRefresh); !h.lastRefresh.IsZero() && since < refreshCooldownThreshold {
+		return errRecentlyRefreshed
+	}
+	h.lastRefresh = time.Now()
+
 	err1 := h.stop(false)
 	if err1 != nil {
 		if !errors.Is(err1, errServerEnd) && !errors.Is(err1, errSvcRunning) {
@@ -410,6 +416,7 @@ func (h *socks5) Refresh() error {
 		}
 		return err1
 	}
+
 	time.Sleep(3 * time.Second) // arbitrary wait
 	err2 := h.Start()
 
@@ -475,10 +482,6 @@ func (h *socks5) dial(network, src, dst string) (cid string, conn net.Conn, err 
 		return
 	}
 	tab := h.route(network, src, dst)
-	if tab == nil {
-		err = errBlocked
-		return
-	}
 	cid = tab.CID
 	if tab.Block {
 		err = errBlocked
@@ -504,7 +507,14 @@ func (h *socks5) pid() (x string) {
 }
 
 func (h *socks5) route(network, src, dst string) *x.Tab {
-	return h.listener.SvcRoute(h.id, h.pid(), network, src, dst)
+	cid := core.Rand64()
+	t := h.listener.SvcRoute(h.id, h.pid(), cid, network, src, dst)
+	if t == nil {
+		log.VV4(cid, "svcsocks5: route: nil tab id(%s) cid(%d) p(%s) src(%s) dst(%s)", h.id, cid, h.pid(), src, dst)
+		t = new(x.Tab)
+		t.CID = cid
+	}
+	return t
 }
 
 func (h *socks5) candial() error {
@@ -904,7 +914,7 @@ func (h *socks5) readUDPExchange(
 }
 
 func (h *socks5) Connect(r *tx.Request, w *net.TCPConn) (cid string, rc net.Conn, err error) {
-	log.D("svcsocks5: tcp: %s; dial", h.ID(), r.Address())
+	log.D("svcsocks5: tcp: %s; dial %s", h.ID(), r.Address())
 	raddr := w.RemoteAddr()
 	if raddr == nil {
 		log.W4("svcsocks5: tcp: %s; err no remote addr", h.ID())

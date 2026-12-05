@@ -36,16 +36,17 @@ import (
 )
 
 type httpx struct {
-	id        string
-	host      string
-	dialer    *net.Dialer
-	refreshMu sync.Mutex
-	svc       *http.Server
-	hdl       *httpxhandle
-	listener  ServerListener
-	queue     queueFn
-	usetls    bool
-	tlsConfig *tls.Config
+	id          string
+	host        string
+	dialer      *net.Dialer
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
+	svc         *http.Server
+	hdl         *httpxhandle
+	listener    ServerListener
+	queue       queueFn
+	usetls      bool
+	tlsConfig   *tls.Config
 
 	// mutable fields below
 	sync.Mutex // protects lifecycle state and svc
@@ -227,10 +228,12 @@ func (h *httpx) route(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http
 	}
 	sid := h.id
 	pid := h.pid()
-	tab := h.listener.SvcRoute(sid, pid, "tcp", src, dst)
+	cid := core.Rand64()
+	tab := h.listener.SvcRoute(sid, pid, cid, "tcp", src, dst)
 	if tab == nil {
-		log.E("svchttp: route: nil tab id(%s) p(%s) src(%s) dst(%s)", h.id, pid, src, dst)
-		return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
+		log.VV4(cid, "svchttp: route: nil tab id(%s) p(%s) src(%s) dst(%s)", h.id, pid, src, dst)
+		tab = new(x.Tab)
+		tab.CID = cid
 	}
 	log.D4(tab.CID, "svchttp: route: tab(%v) id(%s) p(%s) src(%s) dst(%s)", tab, h.id, pid, src, dst)
 	if tab.Block {
@@ -373,11 +376,12 @@ func (h *httpx) routeConnect(host string, ctx *tx.ProxyCtx) (*tx.ConnectAction, 
 
 	sid := h.id
 	pid := h.pid()
-	tab := h.listener.SvcRoute(sid, pid, "tcp", src, target)
+	cid := core.Rand64()
+	tab := h.listener.SvcRoute(sid, pid, cid, "tcp", src, target)
 	if tab == nil {
-		log.W("svchttp: routeConnect: nil tab id(%s) p(%s) src(%s) dst(%s)", h.id, pid, src, target)
-		ctx.Resp = tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
-		return tx.RejectConnect, target
+		log.VV4(cid, "svchttp: routeConnect: nil tab id(%s) cid(%d) p(%s) src(%s) dst(%s)", h.id, cid, pid, src, target)
+		tab = new(x.Tab)
+		tab.CID = cid
 	}
 	log.D4(tab.CID, "svchttp: routeConnect: tab(%v) id(%s) p(%s) src(%s) dst(%s)", tab, h.id, pid, src, target)
 	if tab.Block {
@@ -621,12 +625,19 @@ func (h *httpx) Start() error {
 		return err
 	}
 
+	boundAddr := ln.Addr()
+	if boundAddr == nil {
+		clos(ln)
+		h.status.Store(END)
+		return errNoAddr
+	}
+
 	serveListener := ln
 	if h.usetls {
 		serveListener = tls.NewListener(ln, h.tlsConfig.Clone())
 	}
 	runid := h.runid.Add(1)
-	h.localaddr.Store(ln.Addr().String())
+	h.localaddr.Store(boundAddr.String())
 	h.status.Store(SOK)
 	go func() {
 		err := svc.Serve(serveListener)
@@ -683,6 +694,11 @@ func (h *httpx) Refresh() error {
 	h.refreshMu.Lock()
 	defer h.refreshMu.Unlock()
 
+	if since := time.Since(h.lastRefresh); !h.lastRefresh.IsZero() && since < refreshCooldownThreshold {
+		return errRecentlyRefreshed
+	}
+
+	h.lastRefresh = time.Now()
 	err1 := h.stop(false)
 	if err1 != nil {
 		if !errors.Is(err1, errServerEnd) && !errors.Is(err1, errSvcRunning) {
@@ -692,6 +708,7 @@ func (h *httpx) Refresh() error {
 		}
 		return err1
 	}
+
 	time.Sleep(3 * time.Second) // arbitrary wait
 	err2 := h.Start()
 
