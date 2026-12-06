@@ -268,9 +268,12 @@ func MakeNsICMPListenerExt(who string, ctl Controller, ext []ControlFn) *icmplis
 	return x
 }
 
-// Creates a plain old dialer
+// Creates a plain old dialer with a bounded TCP connect timeout so
+// blackholed or ICMPv6-unreachable SYN-SENT dials do not stall until tcpFwdWatchdog.
 func netdialer() *net.Dialer {
-	x := &net.Dialer{}
+	x := &net.Dialer{
+		Timeout: 10 * time.Second,
+	}
 	// todo: x.KeepAliveConfig = kacfg
 	return x
 }
