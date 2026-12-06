@@ -926,3 +926,11 @@ func (r *retrier) SetDeadline(t time.Time) error {
 	e2 := r.SetWriteDeadline(t)
 	return core.JoinErr(e1, e2)
 }
+
+func asAddrPort(a net.Addr) (n netip.AddrPort) {
+	if a == nil {
+		return
+	}
+	n, _ = netip.ParseAddrPort(a.String())
+	return
+}
