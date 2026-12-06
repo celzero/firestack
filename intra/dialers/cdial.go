@@ -23,16 +23,56 @@ const dialRetryTimeout = 35 * time.Second
 
 var errRetryTimeout = errors.New("dialers: retry timeout")
 
-func reorderIPs(ips []netip.Addr, alwaysExclude netip.Addr) ([]netip.Addr, bool) {
+func networkFamily(network string) (only4, only6 bool) {
+	switch network {
+	case "tcp4", "udp4", "ip4":
+		return true, false
+	case "tcp6", "udp6", "ip6":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func ipMatchesNetwork(ip netip.Addr, network string) bool {
+	ip = ip.Unmap()
+	if !ipok(ip) {
+		return false
+	}
+	only4, only6 := networkFamily(network)
+	if only4 {
+		return ip.Is4()
+	}
+	if only6 {
+		return ip.Is6()
+	}
+	return true
+}
+
+func reorderIPs(ips []netip.Addr, alwaysExclude netip.Addr, network string) ([]netip.Addr, bool) {
 	failingopen := true
 	front := make([]netip.Addr, 0, len(ips))
 	back := make([]netip.Addr, 0, len(ips))
 
-	if len(ips) == 1 {
-		if alwaysExclude.Compare(ips[0]) == 0 || !ipok(ips[0]) {
-			return back, failingopen
+	if alwaysExclude.IsValid() {
+		alwaysExclude = alwaysExclude.Unmap()
+	}
+
+	netOnly4, netOnly6 := networkFamily(network)
+	if netOnly4 || netOnly6 {
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if ip.Compare(alwaysExclude) == 0 || !ipok(ip) {
+				continue
+			}
+			if (netOnly4 && ip.Is4()) || (netOnly6 && ip.Is6()) {
+				front = append(front, ip)
+			}
 		}
-		return append(front, ips[0]), !failingopen
+		if len(front) <= 0 {
+			return nil, failingopen
+		}
+		return front, !failingopen
 	}
 
 	use4 := Use4()
@@ -57,6 +97,7 @@ func reorderIPs(ips []netip.Addr, alwaysExclude netip.Addr) ([]netip.Addr, bool)
 	}
 
 	for _, ip := range ips {
+		ip = ip.Unmap()
 		if ip.Compare(alwaysExclude) == 0 || !ipok(ip) {
 			continue
 		} else if prefer4 && ip.Is4() {
@@ -115,7 +156,7 @@ func commondial2[D rdials, C rconns](d D, network, laddr, raddr string, connect 
 	ips := ipm.Get(domain)
 	dontretry := ips.OneIPOnly() // just one IP, no retries possible
 	confirmed := ips.Confirmed() // may be zeroaddr
-	confirmedIPOK := ipok(confirmed)
+	confirmedIPOK := ipMatchesNetwork(confirmed, network)
 
 	defer func() {
 		dur := time.Since(start)
@@ -125,10 +166,8 @@ func commondial2[D rdials, C rconns](d D, network, laddr, raddr string, connect 
 		}
 	}()
 
-	// One the TODO is fixed, change ipn/proxy.go:Reaches to rely on this behaviour
-	// TODO: confirmedIPOK must be used depending on network type "tcp4", "udp4", "tcp6", "udp6" etc
 	if confirmedIPOK {
-		remote := netip.AddrPortFrom(confirmed, uint16(port))
+		remote := netip.AddrPortFrom(confirmed.Unmap(), uint16(port))
 		if log.Verbose {
 			log.V("commondial: dialing confirmed ip %s for %s", confirmed, remote)
 		}
@@ -158,14 +197,12 @@ func commondial2[D rdials, C rconns](d D, network, laddr, raddr string, connect 
 	}
 
 	ipset := ips.Addrs()
-	// One the TODO is fixed, change ipn/proxy.go:Reaches to rely on this behaviour
-	// TODO: maybeFilter should consider incoming network types "tcp4", "udp4", "tcp6", "udp6" etc
-	ordered, failingopen := reorderIPs(ipset, confirmed)
+	ordered, failingopen := reorderIPs(ipset, confirmed, network)
 	if len(ordered) <= 0 || failingopen {
 		var renewed bool
 		if ips, renewed = renew(domain, ips); renewed {
 			ipset = ips.Addrs()
-			ordered, failingopen = reorderIPs(ipset, confirmed)
+			ordered, failingopen = reorderIPs(ipset, confirmed, network)
 		}
 		if log.Debug {
 			log.D("commondial: renew ips for %s; renewed? %t, failingopen? %t", raddr, renewed, failingopen)
@@ -202,8 +239,8 @@ func commondial2[D rdials, C rconns](d D, network, laddr, raddr string, connect 
 		}
 	}
 
-	if len(ipset) <= 0 {
-		errs = errNoIps
+	if len(ipset) <= 0 || len(ordered) <= 0 {
+		errs = core.OneErr(errs, errNoIps)
 	}
 
 	return nil, errs
