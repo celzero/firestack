@@ -53,13 +53,13 @@ type httpx struct {
 	*tx.ProxyHttpServer
 	localaddr core.MutexValue[string]
 	runid     atomic.Uint64
+	via       atomic.Pointer[core.WeakRef[ipn.Proxy]]
 
 	status atomic.Int32 // status of the server
 }
 
 type httpxhandle struct {
 	AuthHandle
-	px core.MutexValue[ipn.Proxy]
 }
 
 func newHttpServer(id, x string, ctl protect.Controller, listener ServerListener, q queueFn) (*httpx, error) {
@@ -559,30 +559,29 @@ func newProxyTLSConfig(listener string) (*tls.Config, error) {
 	}, nil
 }
 
-func (h *httpx) Hop(p x.Proxy) error {
+func (h *httpx) Hop(ref *core.WeakRef[ipn.Proxy]) error {
 	if h.status.Load() == END {
 		log.D("svchttp: hop: %s not running", h.ID())
 		return errServerEnd
 	}
 
-	if p == nil || core.IsNil(p) {
-		h.hdl.px.Store(nil) // clear
-	} else if pp, ok := p.(ipn.Proxy); ok {
-		dialer := pp.Dialer()
+	if ref != nil {
+		resolved, valid := ref.Get()
+		if !valid || resolved == nil || core.IsNil(resolved) {
+			return errNotProxy
+		}
+		dialer := resolved.Dialer()
 		if dialer == nil || core.IsNil(dialer) {
 			return errNotProxy
 		}
-		h.hdl.px.Store(pp)
-	} else {
-		log.E("svchttp: hop: %s; failed: %T not ipn.Proxy", h.ID(), p)
-		return errNotProxy
 	}
+	h.via.Store(ref)
 
 	if h.Tr != nil {
 		h.Tr.CloseIdleConnections()
 	}
 
-	log.D("svchttp: hop: %s over proxy? %t via %s", h.ID(), p != nil, h.GetAddr())
+	log.D("svchttp: hop: %s over proxy? %t via %s", h.ID(), ref != nil, h.GetAddr())
 
 	return nil
 }
@@ -591,7 +590,11 @@ func (h *httpx) dial(ctx context.Context, network, addr string) (net.Conn, error
 	if err := h.candial(); err != nil {
 		return nil, err
 	}
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if ref := h.via.Load(); ref != nil {
+		px, valid := ref.Get()
+		if !valid || px == nil || core.IsNil(px) {
+			return nil, errNotProxy
+		}
 		dialer := px.Dialer()
 		if dialer == nil || core.IsNil(dialer) {
 			return nil, errNotProxy
@@ -717,6 +720,13 @@ func (h *httpx) Refresh() error {
 	return err2
 }
 
+func (h *httpx) proxy() ipn.Proxy {
+	if ref := h.via.Load(); ref != nil {
+		return ref.Load()
+	}
+	return nil
+}
+
 func (h *httpx) candial() error {
 	switch h.Status() {
 	case END:
@@ -724,7 +734,11 @@ func (h *httpx) candial() error {
 	case SUP:
 		return errServerEnd
 	}
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if ref := h.via.Load(); ref != nil {
+		px, valid := ref.Get()
+		if !valid || px == nil || core.IsNil(px) {
+			return errNotProxy
+		}
 		switch px.Status() {
 		case ipn.END:
 			return errProxyEnd
@@ -736,7 +750,7 @@ func (h *httpx) candial() error {
 }
 
 func (h *httpx) pid() (x string) {
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if px := h.proxy(); px != nil && core.IsNotNil(px) {
 		x = px.ID()
 	}
 	return
@@ -747,7 +761,7 @@ func (h *httpx) ID() string {
 }
 
 func (h *httpx) GetAddr() string {
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if px := h.proxy(); px != nil && core.IsNotNil(px) {
 		return px.GetAddr()
 	}
 	return h.host
@@ -762,7 +776,7 @@ func (h *httpx) Status() int32 {
 }
 
 func (h *httpx) Type() string {
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if h.via.Load() != nil {
 		return PXHTTP // proxied
 	}
 	return SVCHTTP // direct

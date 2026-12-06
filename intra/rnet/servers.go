@@ -60,7 +60,10 @@ var (
 
 // todo: github.com/txthinking/brook/blob/master/pac.go
 
-type Server x.Server
+type Server interface {
+	x.Server
+	Hop(*core.WeakRef[ipn.Proxy]) error
+}
 
 type Services x.Services
 
@@ -98,9 +101,11 @@ func NewServices(pctx context.Context, proxies ipn.Proxies, ctl protect.Controll
 	return svc
 }
 
-func (s *services) AddServer(typ, id, url string) (svc x.Server, err error) {
+func (s *services) AddServer(typ, id, url string) (x.Server, error) {
 	s.RemoveServer(id)
 
+	var svc Server
+	var err error
 	switch typ {
 	case SVCSOCKS5, PXSOCKS5:
 		svc, err = newSocks5Server(id, url, s.ctl, s.listener, s.queueSummary)
@@ -133,11 +138,14 @@ func (s *services) AddServer(typ, id, url string) (svc x.Server, err error) {
 }
 
 func (s *services) Bridge(serverid, proxyid string) (err error) {
-	svc, err := s.GetServer(serverid)
-
+	server, err := s.GetServer(serverid)
 	if err != nil {
 		log.W("svc: bridge: no server %s; err? %v", serverid, err)
 		return
+	}
+	svc, ok := server.(Server)
+	if !ok {
+		return errNotProxy
 	}
 	// remove existing bridge, if any
 	if len(proxyid) <= 0 {
@@ -149,19 +157,23 @@ func (s *services) Bridge(serverid, proxyid string) (err error) {
 	if s.proxies == nil || core.IsNil(s.proxies) {
 		return errNotProxy
 	}
-	px, err := s.proxies.ProxyFor(proxyid)
+	ref, err := s.proxies.ProxyRef("svc.bridge."+serverid, proxyid)
 	if err != nil {
-		log.W("svc: bridge: no proxy %s for %s; err? %v", proxyid, serverid, err)
+		log.W("svc: bridge: no proxy ref %s for %s; err? %v", proxyid, serverid, err)
 		return
 	}
-	if px == nil || core.IsNil(px) {
+	if ref == nil {
+		return errNotProxy
+	}
+	px, valid := ref.Get()
+	if !valid || px == nil || core.IsNil(px) {
 		return errNotProxy
 	}
 
 	svcstr := fmt.Sprintf("%s/%s (%d) at %s", serverid, svc.Type(), svc.Status(), svc.GetLocalAddr())
 	pxstr := fmt.Sprintf("%s/%s (%d) at %s", proxyid, px.Type(), px.Status(), px.GetAddr())
 
-	err = svc.Hop(px)
+	err = svc.Hop(ref)
 
 	log.I("svc: bridge: %s with %s; hop err? %v", svcstr, pxstr, err)
 

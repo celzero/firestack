@@ -31,8 +31,6 @@ const (
 )
 
 type Server interface {
-	// Sets the proxy as the next hop.
-	Hop(p Proxy) error
 	// ID returns the ID of the server.
 	ID() string
 	// Start starts the server.

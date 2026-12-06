@@ -72,13 +72,13 @@ type socks5 struct {
 	tcpListener *net.TCPListener
 	udpListener *net.UDPConn
 	runid       atomic.Uint64
+	via         atomic.Pointer[core.WeakRef[ipn.Proxy]]
 	status      atomic.Int32 // SUP, SOK, SKO, END
 }
 
 type socks5handler struct {
 	// not used; see dial, TCPHandle, and UDPHandle
 	tx.DefaultHandle
-	px core.MutexValue[ipn.Proxy]
 }
 
 // newSocks5Server creates a new socks5 server with the given id, url, controller, and listener.
@@ -133,25 +133,24 @@ func newSocks5Server(id, x string, ctl protect.Controller, listener ServerListen
 	return s, nil
 }
 
-func (h *socks5) Hop(p x.Proxy) error {
+func (h *socks5) Hop(ref *core.WeakRef[ipn.Proxy]) error {
 	if h.status.Load() == END {
 		log.D("svcsocks5: hop: %s not running", h.ID())
 		return errServerEnd
 	}
 
-	if p == nil || core.IsNil(p) {
-		h.hdl.px.Store(nil) // clear
-	} else if pp, ok := p.(ipn.Proxy); ok {
-		dialer := pp.Dialer()
+	if ref != nil {
+		resolved, valid := ref.Get()
+		if !valid || resolved == nil || core.IsNil(resolved) {
+			return errNotProxy
+		}
+		dialer := resolved.Dialer()
 		if dialer == nil || core.IsNil(dialer) {
 			return errNotProxy
 		}
-		h.hdl.px.Store(pp)
-	} else {
-		log.E("svcsocks5: hop: %s; failed: %T not ipn.Proxy", h.ID(), p)
-		return errNotProxy
 	}
-	log.D("svcsocks5: hop: %s over proxy? %t via %s", h.ID(), p != nil, h.GetLocalAddr())
+	h.via.Store(ref)
+	log.D("svcsocks5: hop: %s over proxy? %t via %s", h.ID(), ref != nil, h.GetLocalAddr())
 
 	return nil
 }
@@ -437,8 +436,15 @@ func (h *socks5) ID() string {
 	return h.id
 }
 
+func (h *socks5) proxy() ipn.Proxy {
+	if ref := h.via.Load(); ref != nil {
+		return ref.Load()
+	}
+	return nil
+}
+
 func (h *socks5) GetAddr() string {
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if px := h.proxy(); px != nil && core.IsNotNil(px) {
 		return px.GetAddr()
 	}
 	return h.url
@@ -453,7 +459,7 @@ func (h *socks5) Status() int32 {
 }
 
 func (h *socks5) Type() string {
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if h.via.Load() != nil {
 		return PXSOCKS5 // proxied
 	}
 	return SVCSOCKS5 // direct
@@ -487,7 +493,11 @@ func (h *socks5) dial(network, src, dst string) (cid string, conn net.Conn, err 
 		err = errBlocked
 		return
 	}
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if ref := h.via.Load(); ref != nil {
+		px, valid := ref.Get()
+		if !valid || px == nil || core.IsNil(px) {
+			return cid, nil, errNotProxy
+		}
 		dialer := px.Dialer()
 		if dialer == nil || core.IsNil(dialer) {
 			return cid, nil, errNotProxy
@@ -500,7 +510,7 @@ func (h *socks5) dial(network, src, dst string) (cid string, conn net.Conn, err 
 }
 
 func (h *socks5) pid() (x string) {
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if px := h.proxy(); px != nil && core.IsNotNil(px) {
 		x = px.ID()
 	}
 	return
@@ -524,7 +534,11 @@ func (h *socks5) candial() error {
 	case SUP:
 		return errServerEnd
 	}
-	if px := h.hdl.px.Load(); px != nil && core.IsNotNil(px) {
+	if ref := h.via.Load(); ref != nil {
+		px, valid := ref.Get()
+		if !valid || px == nil || core.IsNil(px) {
+			return errNotProxy
+		}
 		st := px.Status()
 		switch st {
 		case ipn.END:
