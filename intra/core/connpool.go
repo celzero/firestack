@@ -11,7 +11,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"runtime"
 	"sync"
@@ -22,7 +21,6 @@ import (
 
 	"github.com/celzero/firestack/intra/log"
 	"github.com/miekg/dns"
-	"golang.org/x/sys/unix"
 )
 
 const pooluseread = false                 // never used; for documentation only
@@ -442,53 +440,6 @@ func (a agingconn) keepalive(y bool) bool {
 
 // github.com/go-sql-driver/mysql/blob/f20b28636/conncheck.go
 // github.com/redis/go-redis/blob/cc9bcb0c0/internal/pool/conn_check.go
-func (a agingconn) canread() error {
-	sc := a.sc
-	if sc == nil {
-		return errNotSyscallConn
-	}
-
-	var checkErr error
-	var ctlErr error
-
-	if pooluseread { // stackoverflow.com/q/12741386
-		ctlErr = sc.Read(func(fd uintptr) bool {
-			// 0 byte reads do not work to detect readability:
-			// see: go-review.googlesource.com/c/go/+/23227
-			// pitfalls: github.com/redis/go-redis/issues/3137
-			var buf [1]byte
-			n, err := syscall.Read(int(fd), buf[:])
-			switch {
-			case n == 0 && err == nil:
-				checkErr = io.EOF
-			case n > 0:
-				// conn is supposed to be idle
-				checkErr = errUnexpectedRead
-			case errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK):
-				checkErr = nil
-			default:
-				checkErr = err
-			}
-			return true
-		})
-	} else {
-		ctlErr = sc.Control(func(fd uintptr) {
-			fds := []unix.PollFd{
-				{Fd: int32(fd), Events: unix.POLLIN | unix.POLLERR},
-			}
-			n, err := unix.Poll(fds, 0)
-			if err != nil {
-				checkErr = fmt.Errorf("%w: %w", errPoolPollFailed, err)
-			}
-			if n > 0 {
-				checkErr = fmt.Errorf("%w: %d (must be 0), errno: %v",
-					errPoolPollResult, n, fds[0].Revents)
-			}
-		})
-	}
-	return JoinErr(ctlErr, checkErr) // may return nil
-}
-
 func (a agingconn) resetDeadline() {
 	if a.c == nil || IsNil(a.c) {
 		return

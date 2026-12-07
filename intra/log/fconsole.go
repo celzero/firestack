@@ -46,13 +46,6 @@ func (p *fconsole) Log(lvl LogLevel, msg Logmsg) {
 	p.write(lvl, msg)
 }
 
-func setNonblock(f *os.File) error {
-	if f == nil {
-		return nil
-	}
-	return syscall.SetNonblock(int(f.Fd()), true)
-}
-
 func (f *fconsole) write(lvl LogLevel, m Logmsg) error {
 	if len(m) == 0 {
 		return nil
