@@ -24,6 +24,9 @@ import (
 const (
 	smmchSize                = 256 // some comfortably high number
 	refreshCooldownThreshold = 2500 * time.Millisecond
+
+	// immediate is the wait time before sending a summary to the listener.
+	immediate = time.Duration(0)
 )
 
 const (
@@ -274,22 +277,23 @@ func (s *services) processSummaries() {
 				return // channel closed
 			}
 			if sum != nil {
-				s.sendSummary(sum)
+				s.sendSummary(sum, immediate)
 			}
 		}
 	}
 }
 
 // sendSummary sends a summary to the listener; thread-safe.
-func (s *services) sendSummary(sum *ServerSummary) {
-	// sleep a bit to avoid scenario where kotlin-land
+func (s *services) sendSummary(smm *ServerSummary, after time.Duration) {
+	// sleep as required; avoids scenario where kotlin-land
 	// hasn't yet had the chance to persist info about
 	// this conn (cid) to meaninfully process its summary
-	const after = 50 * time.Millisecond
-	time.Sleep(after)
+	if after > 0 {
+		time.Sleep(after)
+	}
 
 	if log.Verbose {
-		log.VV4(svcid(sum), "svc: sendNotif: %s", sum)
+		log.VV4(svcid(smm), "svc: sendNotif: %s", smm)
 	}
-	s.listener.OnSvcComplete(sum.ServerSummary)
+	s.listener.OnSvcComplete(smm.ServerSummary)
 }

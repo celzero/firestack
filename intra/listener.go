@@ -28,9 +28,9 @@ type FlowSummary struct {
 	RPID string
 	// UID of the app that owns this flow (sans ICMP).
 	UID string
-	// Source IP.
+	// Source IP:port.
 	Source string
-	// Remote IP, if dialed in.
+	// Remote IP:port, if dialed in.
 	Target string
 	// Total bytes downloaded.
 	Rx int64

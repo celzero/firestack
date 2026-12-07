@@ -239,7 +239,7 @@ func (h *httpx) route(req *http.Request, ctx *tx.ProxyCtx) (*http.Request, *http
 	if tab.Block {
 		return req, tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
 	}
-	stat := &httpSummary{ssu: serverSummary(h.Type(), sid, pid, tab.CID), queue: h.queue}
+	stat := &httpSummary{ssu: serverSummary(h.Type(), sid, pid, tab.CID, src, dst), queue: h.queue}
 	if req.Body != nil {
 		req.Body = &countingReadCloser{ReadCloser: req.Body, count: &stat.tx}
 	}
@@ -388,7 +388,7 @@ func (h *httpx) routeConnect(host string, ctx *tx.ProxyCtx) (*tx.ConnectAction, 
 		ctx.Resp = tx.NewResponse(req, tx.ContentTypeText, http.StatusForbidden, "Forbidden")
 		return tx.RejectConnect, target
 	}
-	ctx.UserData = serverSummary(h.Type(), sid, pid, tab.CID)
+	ctx.UserData = serverSummary(h.Type(), sid, pid, tab.CID, src, target)
 	hijackact := &tx.ConnectAction{
 		Action: tx.ConnectHijack,
 		Hijack: func(r *http.Request, client net.Conn, c *tx.ProxyCtx) {

@@ -60,14 +60,16 @@ func svcid(s *ServerSummary) string {
 	return s.CID
 }
 
-func serverSummary(typ, sid, pid, cid string) *ServerSummary {
+func serverSummary(typ, sid, pid, cid, source, target string) *ServerSummary {
 	return &ServerSummary{
 		ServerSummary: &x.ServerSummary{
-			Type: typ,
-			SID:  sid,
-			PID:  pid,
-			CID:  cid,
-			Msg:  errNop.Error(),
+			Type:   typ,
+			SID:    sid,
+			PID:    pid,
+			CID:    cid,
+			Source: source,
+			Target: target,
+			Msg:    errNop.Error(),
 		},
 		start: time.Now(),
 	}

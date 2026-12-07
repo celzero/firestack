@@ -67,12 +67,16 @@ type Services interface {
 type ServerSummary struct {
 	// http1, socks5, etc.
 	Type string
-	// Server ID.
+	// Server (listener) ID.
 	SID string
 	// Proxy ID (hop) that handled egress, if any.
 	PID string
 	// Connection id
 	CID string
+	// Source HosrOrIP:Port.
+	Source string
+	// Remote HostOrIP:Port.
+	Target string
 	// Total uploaded (bytes).
 	Tx int64
 	// Total downloaded (bytes).

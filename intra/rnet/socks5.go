@@ -624,7 +624,11 @@ func (h *socks5) tcphandle(s *tx.Server, ingress *net.TCPConn, r *tx.Request) (e
 		var cid string
 		var egress net.Conn
 		cid, egress, err = h.Connect(r, ingress)
-		ssu := serverSummary(h.Type(), h.ID(), h.pid(), cid)
+		source := ""
+		if remote := ingress.RemoteAddr(); remote != nil {
+			source = remote.String()
+		}
+		ssu := serverSummary(h.Type(), h.ID(), h.pid(), cid, source, r.Address())
 		defer func() {
 			ssu.done(err)
 			if h.queue != nil {
@@ -808,7 +812,7 @@ func (h *socks5) openUDPExchange(
 	send func(*tx.UDPExchange, []byte) error,
 ) (*tx.UDPExchange, *udpSummary, string, error) {
 	cid, uc, err := h.dial("udp", src, dst)
-	ssu := serverSummary(h.Type(), h.ID(), h.pid(), cid)
+	ssu := serverSummary(h.Type(), h.ID(), h.pid(), cid, src, dst)
 	log.D4(svcid(ssu), "svcsocks5: udp: %s; dst %s", cid, dst)
 	if err != nil {
 		if uc != nil {

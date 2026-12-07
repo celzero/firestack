@@ -388,8 +388,6 @@ func (h *baseHandler) processSummaries() {
 
 // sendSummary sends a summary to the listener; thread-safe.
 func (h *baseHandler) sendSummary(s *FlowSummary, after time.Duration) {
-	defer core.Recover(core.DontExit, "c.sendNotif: "+s.ID)
-
 	if after > 0 {
 		// sleep a bit to avoid scenario where kotlin-land
 		// hasn't yet had the chance to persist info about
