@@ -114,22 +114,23 @@ func (d *dns64) ipmapper() ipmap.IPMapper {
 func (d *dns64) pauseOrResume() {
 	pt := settings.PtMode.Load()
 	has6 := dialers.Use6()
+	has4 := dialers.Use4()
 	if pt == settings.PtModeNone {
 		if d.paused.CompareAndSwap(false, true) {
 			log.I("dns64: flow: disabled; pausing...")
 		}
-	} else if pt == settings.PtModeAuto && !has6 {
-		// in auto mode, but no v6; pause 6to4 translations
-		// in force 4 via 6 mode; 6to4 does not make sense
+	} else if pt == settings.PtModeAuto && (!has6 || has4) {
+		// in auto mode, pause 6to4 when no ipv6 or native ipv4 is available
 		if d.paused.CompareAndSwap(false, true) {
-			log.I("dns64: flow: auto; no ipv6; pausing...")
+			log.I("dns64: flow: auto; has6(%t) has4(%t); pausing...", has6, has4)
 		}
 	} else {
+		// PtModeForce64, PtModeForce46, PtModeForce, or PtModeAuto with has6 && !has4
 		if d.paused.CompareAndSwap(true, false) {
 			dormant := d.allIP64s()
-			log.I("dns64: flow: forced or have ipv6? %t; resuming %d resolver(s)...", has6, len(dormant))
+			log.I("dns64: flow: pt(%d) has6(%t) has4(%t); resuming %d resolver(s)...", pt, has6, has4, len(dormant))
 			for id := range dormant {
-				readded := !d.AddResolver(id)
+				readded := d.AddResolver(id)
 				logwif(!readded)("dns64: re-add resolver(%s); ok? %t", id, readded)
 			}
 		}
@@ -184,7 +185,7 @@ func (d *dns64) AddResolver(r string) (ok bool) {
 		d.ofStdlib()
 	}
 
-	if !d.register(id) { // re-register to start with a clean slate
+	if d.register(id) { // re-register to start with a clean slate
 		log.VV("dns64: skipping query phase for resolver(%s); paused...", r)
 		return
 	}
@@ -316,6 +317,8 @@ func (d *dns64) eval(network string, force64 bool, ansin *dns.Msg, r, uid string
 		// xdns.MaybeToQuadA failed for every A ans4 record
 		return nil
 	}
+	ans64.Id = ansin.Id
+	ans64.Question = ansin.Question
 	return ans64
 }
 
@@ -353,7 +356,7 @@ func (d *dns64) query64(network string, msg6 *dns.Msg, r, uid string) (*dns.Msg,
 		res, err = dialers.QueryFor(m, msg4, uid, r)
 
 		hasAns = xdns.HasAnyAnswer(res)
-		log.D("dns64: tcp: for %s over %s: q(%s) / a(%d) / e(%v) / e-not-nil(%t)",
+		log.D("dns64: tcp: for %s over %s: q(%s) / a(%t) / e(%v) / e-not-nil(%t)",
 			uid, r, q4, hasAns, err, err != nil)
 		if err != nil {
 			return nil, err
