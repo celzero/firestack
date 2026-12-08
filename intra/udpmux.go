@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/celzero/firestack/intra/core"
-	"github.com/celzero/firestack/intra/dialers"
 	"github.com/celzero/firestack/intra/log"
 	"github.com/celzero/firestack/intra/settings"
 )
@@ -590,22 +589,36 @@ func timedout(err error) bool {
 	return ok && x.Timeout()
 }
 
+// muxKey partitions muxers by both tunnel-side src and egress IP family so
+// dual-stack flows from the same src never collide on an incompatible socket.
+type muxKey struct {
+	src netip.AddrPort
+	is6 bool // true for IPv6 egress socket family, false for IPv4
+}
+
 type muxTable struct {
 	sync.Mutex
-	t map[string]map[netip.AddrPort]*muxer // pid -> [src -> dst] endpoint independent nat
+	gen uint64
+	t   map[string]map[muxKey]*muxer // pid -> [{src, is6} -> *muxer] endpoint independent nat
 }
 
 type assocFn func(net, dst string) (net.PacketConn, error)
 
 func newMuxTable() *muxTable {
-	return &muxTable{t: make(map[string]map[netip.AddrPort]*muxer)}
+	return &muxTable{t: make(map[string]map[muxKey]*muxer)}
 }
 
 func (e *muxTable) pid(src netip.AddrPort) string {
 	e.Lock()
 	defer e.Unlock()
+	prefer6 := src.Addr().Is6() && !src.Addr().Is4In6()
+	k1 := muxKey{src: src, is6: prefer6}
+	k2 := muxKey{src: src, is6: !prefer6}
 	for _, pxm := range e.t {
-		if mxr := pxm[src]; mxr != nil {
+		if mxr := pxm[k1]; mxr != nil {
+			return mxr.pid
+		}
+		if mxr := pxm[k2]; mxr != nil {
 			return mxr.pid
 		}
 	}
@@ -613,27 +626,29 @@ func (e *muxTable) pid(src netip.AddrPort) string {
 }
 
 func (e *muxTable) associate(cid, pid, uid string, src, dst netip.AddrPort, mk assocFn, v vendor, portfwd bool) (_ net.Conn, err error) {
+	is6 := dst.Addr().Is6() && !dst.Addr().Is4In6()
+	key := muxKey{src: src, is6: is6}
+
 	e.Lock() // lock
 
 	pxm := e.t[pid]
 	if pxm == nil {
-		pxm = make(map[netip.AddrPort]*muxer)
+		pxm = make(map[muxKey]*muxer)
 		e.t[pid] = pxm
 	}
 
-	mxr := pxm[src]
+	mxr := pxm[key]
 	if mxr == nil {
 		// dst may be of a different family than src (4to6, 6to4 etc)
 		// and so, rely on dst to determine the family to listen on.
-		proto := "udp"
-		anyaddr := anyaddr6
-		anyport := uint16(0)
-		if dst.Addr().Is4() && !dialers.Use6() {
-			proto = "udp4"
-			anyaddr = anyaddr4
+		proto := "udp4"
+		anyaddr := anyaddr4
+		if is6 {
+			proto = "udp6"
+			anyaddr = anyaddr6
 		}
-		anyaddrport := netip.AddrPortFrom(anyaddr, anyport)
-		if portfwd {
+		anyaddrport := netip.AddrPortFrom(anyaddr, 0)
+		if portfwd && src.Port() != 0 {
 			anyaddrport = netip.AddrPortFrom(anyaddr, src.Port())
 		}
 
@@ -641,6 +656,14 @@ func (e *muxTable) associate(cid, pid, uid string, src, dst netip.AddrPort, mk a
 		e.Unlock()
 
 		pc, derr := mk(proto, anyaddrport.String())
+		if derr != nil && portfwd && anyaddrport.Port() != 0 {
+			core.Close(pc)
+			fallback := netip.AddrPortFrom(anyaddr, 0)
+			log.W4(cid, "udp: mux: %s portfwd %s failed (%v); retrying with %s",
+				cid, anyaddrport, derr, fallback)
+			anyaddrport = fallback
+			pc, derr = mk(proto, anyaddrport.String())
+		}
 		if derr != nil {
 			core.Close(pc)
 			return nil, derr
@@ -649,22 +672,23 @@ func (e *muxTable) associate(cid, pid, uid string, src, dst netip.AddrPort, mk a
 		e.Lock()
 		pxm = e.t[pid]
 		if pxm == nil {
-			pxm = make(map[netip.AddrPort]*muxer)
+			pxm = make(map[muxKey]*muxer)
 			e.t[pid] = pxm
 		}
 		// another goroutine may have dialed the same
-		if existing := pxm[src]; existing != nil {
+		if existing := pxm[key]; existing != nil {
 			mxr = existing
 			core.Close(pc) // lost the race; drop our pc
-			log.I4(cid, "udp: mux: %s use existing assoc for %s %s via %s; fwd? %t",
-				cid, pid, src, anyaddrport, portfwd)
+			log.I4(cid, "udp: mux: %s use existing assoc for %s %s (v6? %t) via %s; fwd? %t",
+				cid, pid, src, is6, anyaddrport, portfwd)
 		} else {
+			insertGen := e.gen
 			mxr = newMuxer(cid, pid, uid, pc, v, func() {
-				e.dissociate(cid, pid, src)
+				e.dissociate(cid, pid, key, insertGen)
 			})
-			pxm[src] = mxr
-			log.I4(cid, "udp: mux: %s new assoc for %s %s via %s; fwd? %t",
-				cid, pid, src, anyaddrport, portfwd)
+			pxm[key] = mxr
+			log.I4(cid, "udp: mux: %s new assoc for %s %s (v6? %t) via %s; fwd? %t",
+				cid, pid, src, is6, anyaddrport, portfwd)
 		}
 	}
 
@@ -673,7 +697,7 @@ func (e *muxTable) associate(cid, pid, uid string, src, dst netip.AddrPort, mk a
 		return nil, log.EE4(cid, "udp: mux: %s assoc proxy mismatch: %s != %s or %s != %s",
 			cid, mxr.pid, pid, mxr.uid, uid)
 	} else if mxr.uid != uid &&
-		(uid != UNKNOWN_UID_STR || mxr.uid != UNKNOWN_UID_STR) {
+		uid != UNKNOWN_UID_STR && mxr.uid != UNKNOWN_UID_STR {
 		e.Unlock()
 		return nil, log.EE4(cid, "udp: mux: %s assoc uid mismatch: %s != %s or %s != %s",
 			cid, mxr.pid, pid, mxr.uid, uid)
@@ -688,26 +712,34 @@ func (e *muxTable) associate(cid, pid, uid string, src, dst netip.AddrPort, mk a
 	return c, nil
 }
 
-func (e *muxTable) dissociate(cid, pid string, src netip.AddrPort) {
-	log.I4(cid, "udp: mux: %s (%s) dissoc for %s", cid, pid, src)
+func (e *muxTable) dissociate(cid, pid string, key muxKey, gen uint64) {
+	log.I4(cid, "udp: mux: %s (%s) dissoc for %s (v6? %t)", cid, pid, key.src, key.is6)
 
 	e.Lock()
 	defer e.Unlock()
-	pxm := e.t[pid] // may be nil and that's okay
-	delete(pxm, src)
+	if e.gen != gen {
+		return
+	}
+	if pxm := e.t[pid]; pxm != nil {
+		delete(pxm, key)
+		if len(pxm) == 0 {
+			delete(e.t, pid)
+		}
+	}
 }
 
 // reset closes all muxers and clears the table. Called on tunnel restarts so
 // that stale muxers (bound to the previous stack's conns) don't survive into
-// the new stack. The dissociate callbacks of stopped muxers operate on the
-// replaced table and are no-ops.
+// the new stack. The dissociate callbacks of stopped muxers carry an older gen
+// and are no-ops.
 func (e *muxTable) reset() {
 	if e == nil {
 		return
 	}
 	e.Lock()
+	e.gen++
 	pxms := e.t
-	e.t = make(map[string]map[netip.AddrPort]*muxer)
+	e.t = make(map[string]map[muxKey]*muxer)
 	e.Unlock()
 
 	for _, pxm := range pxms {
