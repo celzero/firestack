@@ -311,10 +311,8 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	if isAnyBasePid(pids) && h.isDNS(target) { // see udp.go:Connect
 		synack, synackerr := h.handshakeIfNeededOrClose(gconn, smm)
 		if !synack {
-			// if IPv6, stall a bit more so apps doing HappyEyeballs will try IPv4
-			if delayForHappyEyeballs {
-				time.Sleep(400 * time.Millisecond)
-			}
+			// With HappyEyeballs enabled, clos(gconn) immediately sends RST on the
+			// unestablished SYN so apps (RFC 8305) fall back to IPv4 without stalling.
 			clos(gconn)
 			h.queueSummary(smm.done(synackerr))
 			return deny
@@ -382,10 +380,8 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		}
 	}
 
-	// if IPv6, stall a bit more so apps doing HappyEyeballs will try IPv4
-	if delayForHappyEyeballs {
-		time.Sleep(400 * time.Millisecond)
-	}
+	// With HappyEyeballs enabled, clos(gconn) immediately sends RST on the
+	// unestablished SYN so apps (RFC 8305) fall back to IPv4 without stalling.
 	h.queueSummary(smm.done(err))
 	clos(gconn) // denied
 	return deny
