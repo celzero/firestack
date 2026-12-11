@@ -86,6 +86,32 @@ type odohtransport struct {
 	preferWK         bool // prefer .well-known over svcb/https probe
 }
 
+func parseOdohProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+
+	proxyurl, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ODoH proxy URL: %w", err)
+	}
+	if !strings.EqualFold(proxyurl.Scheme, "https") {
+		return nil, fmt.Errorf("unsupported ODoH proxy scheme %s", proxyurl.Scheme)
+	}
+	proxyurl.Scheme = "https"
+	if proxyurl.Hostname() == "" {
+		return nil, fmt.Errorf("no hostname in ODoH proxy URL %s", raw)
+	}
+	if len(proxyurl.Path) <= 1 {
+		proxyurl.Path = odohproxypath
+	}
+	return proxyurl, nil
+}
+
 // TODO: Keep a context here so that queries can be canceled.
 type transport struct {
 	*odohtransport // stackoverflow.com/a/28505394
@@ -151,7 +177,8 @@ func NewTransport2(ctx context.Context, id, rawurl string, addrs []string, px ip
 
 // NewTransport returns a POST-only Oblivious DoH transport.
 // `id` identifies this transport.
-// `endpoint` is the ODoH proxy that liaisons with the target.
+// `endpoint` is the optional ODoH proxy that liaisons with the target.
+// It may be a bare hostname or an HTTPS URL; any other scheme is rejected.
 // `target` is the ODoH resolver.
 // `addrs` is a list of IP addresses to bootstrap endpoint dialers.
 // `px` is the proxy provider, never nil.
@@ -246,14 +273,14 @@ func newTransport(ctx context.Context, typ, id, rawurl, ipurl, otargeturl string
 		if err != nil || targeturl == nil || targeturl.Hostname() == "" {
 			return nil, core.JoinErr(errNoOdohTarget, err)
 		}
-		proxyurl, _ := url.Parse(proxy) // ignore err as proxy may be empty
+		proxyurl, err := parseOdohProxyURL(proxy)
+		if err != nil {
+			return nil, err
+		}
 
 		// addrs are proxy addresses if proxy is not empty, otherwise target addresses
-		if proxyurl != nil && proxyurl.Hostname() != "" {
+		if proxyurl != nil {
 			renewed = dnsx.RegisterAddrs(id, proxyurl.Hostname(), addrs)
-			if len(proxyurl.Path) <= 1 { // should not be "" or "/"
-				proxyurl.Path = odohproxypath // default: "/proxy"
-			}
 			t.odohproxyurl = proxyurl.String()
 			t.odohproxyname = proxyurl.Hostname()
 			t.odohproxyport = DohPortU16
