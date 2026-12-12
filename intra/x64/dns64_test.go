@@ -8,6 +8,7 @@ package x64
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -193,4 +194,149 @@ func TestPauseOrResumeAndAddResolver(t *testing.T) {
 	if d.isPaused() {
 		t.Fatalf("PtModeForce64: expected paused=false")
 	}
+}
+
+func TestAddResolverUnderlayUsesSystemTransportOnResume(t *testing.T) {
+	prevPt := settings.PtMode.Load()
+	prevUse4, prevUse6 := dialers.Use4(), dialers.Use6()
+	t.Cleanup(func() {
+		settings.PtMode.Store(prevPt)
+		switch {
+		case prevUse4 && prevUse6:
+			dialers.IPProtos(settings.IP46)
+		case prevUse6:
+			dialers.IPProtos(settings.IP6)
+		default:
+			dialers.IPProtos(settings.IP4)
+		}
+	})
+
+	_, wantNet, err := net.ParseCIDR("64:ff9b::/96")
+	if err != nil {
+		t.Fatalf("ParseCIDR: %v", err)
+	}
+
+	makeAAAA := func(q *dns.Msg, truncated bool) *dns.Msg {
+		resp := new(dns.Msg)
+		resp.SetReply(q)
+		resp.Truncated = truncated
+		resp.Answer = []dns.RR{
+			&dns.AAAA{
+				Hdr: dns.RR_Header{
+					Name:   dnsx.Rfc7050WKN,
+					Rrtype: dns.TypeAAAA,
+					Class:  dns.ClassINET,
+					Ttl:    60,
+				},
+				AAAA: net.ParseIP("64:ff9b::192.0.0.170"),
+			},
+		}
+		return resp
+	}
+
+	hasPrefix := func(nets []net.IPNet, target *net.IPNet) bool {
+		for _, n := range nets {
+			if n.String() == target.String() {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("resume_underlay_uses_system_transport", func(t *testing.T) {
+		settings.PtMode.Store(settings.PtModeNone)
+		d := newTestDns64()
+		d.pauseOrResume()
+		if !d.isPaused() {
+			t.Fatalf("expected paused=true under PtModeNone")
+		}
+
+		var recorded [][]string
+		d.kickstart(&mockMapper{
+			lookupFn: func(q *dns.Msg, uid string, tids ...string) (*dns.Msg, error) {
+				cp := append([]string(nil), tids...)
+				recorded = append(recorded, cp)
+				if len(tids) == 1 && tids[0] == dnsx.System {
+					return makeAAAA(q, false), nil
+				}
+				return nil, errors.New("errNoSuchTransport")
+			},
+		})
+
+		if ok := d.AddResolver(dnsx.System); ok {
+			t.Fatalf("AddResolver(dnsx.System) while paused = true, want false")
+		}
+		all := d.allIP64s()
+		if _, exists := all[dnsx.UnderlayResolver]; !exists {
+			t.Fatalf("expected d.allIP64s() to contain %q while paused, got %v", dnsx.UnderlayResolver, all)
+		}
+
+		settings.PtMode.Store(settings.PtModeForce64)
+		d.pauseOrResume()
+		if d.isPaused() {
+			t.Fatalf("expected paused=false under PtModeForce64")
+		}
+
+		if len(recorded) == 0 {
+			t.Fatalf("expected mockMapper to be called on resume, got 0 calls")
+		}
+		for i, tids := range recorded {
+			if len(tids) != 1 || tids[0] != dnsx.System {
+				t.Fatalf("call %d tids = %v, want [%s]", i, tids, dnsx.System)
+			}
+		}
+
+		all = d.allIP64s()
+		nets, exists := all[dnsx.UnderlayResolver]
+		if !exists {
+			t.Fatalf("expected %q to remain in d.allIP64s() after resume", dnsx.UnderlayResolver)
+		}
+		if !hasPrefix(nets, wantNet) {
+			t.Fatalf("expected %q prefixes to contain %s, got %v", dnsx.UnderlayResolver, wantNet, nets)
+		}
+	})
+
+	t.Run("direct_underlay_and_truncated_tcp_retry_use_system", func(t *testing.T) {
+		settings.PtMode.Store(settings.PtModeForce64)
+		d := newTestDns64()
+		d.pauseOrResume()
+		if d.isPaused() {
+			t.Fatalf("expected paused=false under PtModeForce64")
+		}
+
+		var recorded [][]string
+		calls := 0
+		d.kickstart(&mockMapper{
+			lookupFn: func(q *dns.Msg, uid string, tids ...string) (*dns.Msg, error) {
+				calls++
+				cp := append([]string(nil), tids...)
+				recorded = append(recorded, cp)
+				if calls == 1 {
+					return makeAAAA(q, true), nil
+				}
+				return makeAAAA(q, false), nil
+			},
+		})
+
+		if ok := d.AddResolver(dnsx.UnderlayResolver); !ok {
+			t.Fatalf("AddResolver(dnsx.UnderlayResolver) = false, want true")
+		}
+		if calls != 2 {
+			t.Fatalf("mockMapper call count = %d, want 2", calls)
+		}
+		for i, tids := range recorded {
+			if len(tids) != 1 || tids[0] != dnsx.System {
+				t.Fatalf("call %d tids = %v, want [%s]", i, tids, dnsx.System)
+			}
+		}
+
+		all := d.allIP64s()
+		nets, exists := all[dnsx.UnderlayResolver]
+		if !exists {
+			t.Fatalf("expected %q in d.allIP64s()", dnsx.UnderlayResolver)
+		}
+		if !hasPrefix(nets, wantNet) {
+			t.Fatalf("expected %q prefixes to contain %s, got %v", dnsx.UnderlayResolver, wantNet, nets)
+		}
+	})
 }

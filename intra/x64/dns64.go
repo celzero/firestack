@@ -174,6 +174,7 @@ func (d *dns64) isPaused() bool {
 
 func (d *dns64) AddResolver(r string) (ok bool) {
 	id := id64(r)
+	queryID := r
 	switch id {
 	case dnsx.Local464Resolver:
 		return d.ofLocal464() == nil
@@ -183,6 +184,11 @@ func (d *dns64) AddResolver(r string) (ok bool) {
 		// stdlib must be re-calc on network changes; addition of a new
 		// dnsx.System resolver is a proxy for a network change, so re-calc stdlib
 		d.ofStdlib()
+		// pauseOrResume() iterates d.allIP64s() and passes the normalized map key
+		// dnsx.UnderlayResolver ("__underlay"), which is not a registered transport ID
+		// in determineTransport; querying "__underlay" fails with errNoSuchTransport and
+		// triggers deferred RemoveResolver, so discovery queries must pass dnsx.System.
+		queryID = dnsx.System
 	}
 
 	if d.register(id) { // re-register to start with a clean slate
@@ -203,22 +209,22 @@ func (d *dns64) AddResolver(r string) (ok bool) {
 		return
 	}
 
-	ans, err := dialers.Query(m, arpa64, r)
+	ans, err := dialers.Query(m, arpa64, queryID)
 
 	if err != nil || ans == nil || !xdns.HasAnyAnswer(ans) {
-		log.W("dns64: udp: could not query %s[%s] or empty ans; err %v", r, id, err)
+		log.W("dns64: udp: could not query %s[%s] or empty ans; err %v", queryID, id, err)
 		return
 	}
 
 	if ans.Truncated { // should never be the case for DOH, ODOH, DOT
 		// else if: returned response is truncated dns ans, retry over tcp
-		ans, err = dialers.Query(m, arpa64, r)
+		ans, err = dialers.Query(m, arpa64, queryID)
 		if err != nil {
-			log.W("dns64: tcp: could not query resolver %s[%s]; err %v", r, id, err)
+			log.W("dns64: tcp: could not query resolver %s[%s]; err %v", queryID, id, err)
 			return
 		}
 		if !xdns.HasAnyAnswer(ans) {
-			log.W("dns64: tcp: invalid response from resolver %s[%s]", r, id)
+			log.W("dns64: tcp: invalid response from resolver %s[%s]", queryID, id)
 			return
 		}
 	}
@@ -236,7 +242,7 @@ func (d *dns64) AddResolver(r string) (ok bool) {
 
 	ok = err == nil
 
-	logwif(!ok)("dns64: failed to add %s[%s] ips(%v); err %v", r, id, ips, err)
+	logwif(!ok)("dns64: failed to add %s[%s] ips(%v); err %v", queryID, id, ips, err)
 	return
 }
 
