@@ -275,6 +275,7 @@ func newTransport(ctx context.Context, typ, id, rawurl, ipurl, otargeturl string
 		}
 		proxyurl, err := parseOdohProxyURL(proxy)
 		if err != nil {
+			done()
 			return nil, err
 		}
 
