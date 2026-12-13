@@ -4,10 +4,22 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
 )
+
+func skipIfUnprivilegedOrNonLinux(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skipf("skipping on %s: requires linux socket protection", runtime.GOOS)
+	}
+	if os.Getuid() == 2000 {
+		t.Skipf("skipping under uid 2000 (adb shell): unprivileged socket bind/protect restricted")
+	}
+}
 
 // The fake protector just records the file descriptors it was given.
 type fakeProtector struct {
@@ -53,6 +65,7 @@ func verifyMatch(t *testing.T, conn hasSyscallConn, p *fakeProtector) {
 }
 
 func TestDialTCP(t *testing.T) {
+	skipIfUnprivilegedOrNonLinux(t)
 	l, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +89,7 @@ func TestDialTCP(t *testing.T) {
 }
 
 func TestListenUDP(t *testing.T) {
+	skipIfUnprivilegedOrNonLinux(t)
 	udpaddr, err := net.ResolveUDPAddr("udp", "localhost:0")
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +108,7 @@ func TestListenUDP(t *testing.T) {
 }
 
 func TestLookupIPAddr(t *testing.T) {
+	skipIfUnprivilegedOrNonLinux(t)
 	p := &fakeProtector{}
 	d := MakeDialer(p)
 	d.Resolver.LookupIPAddr(context.Background(), "foo.test.")

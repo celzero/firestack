@@ -38,13 +38,13 @@ func mustMakeXips(t *testing.T, tid, uid string, pri, sec []netip.Addr, ttl time
 	return x
 }
 
-// TestRegisterLockedTTLClamp asserts that the xips and alg-answer ttls are
-// floored at ttl8s but otherwise carry the upstream answer's ttl (no cap).
+// TestRegisterLockedTTLClamp asserts that xipsttl is floored at ttl8s and
+// ansttl is floored at ttl2m (alg.go:1817), otherwise carrying the upstream ttl.
 func TestRegisterLockedTTLClamp(t *testing.T) {
 	cases := []struct {
 		name    string
 		ttlIn   time.Duration
-		wantTTL time.Duration // expected ttl for both ansttl and xipsttl
+		wantTTL time.Duration // expected xipsttl; ansttl uses max(ttl2m, wantTTL)
 	}{
 		{
 			name:    "sub-min ttl raised to 8s",
@@ -92,15 +92,21 @@ func TestRegisterLockedTTLClamp(t *testing.T) {
 			gotAnsTTL := ans.ttl.Sub(now)
 			gotXipTTL := ans.ips.pri[tid].ttl.Sub(now)
 
-			for name, got := range map[string]time.Duration{
-				"ansttl":  gotAnsTTL,
-				"xipsttl": gotXipTTL,
+			// alg.go:1817 intentionally sets algttl := max(ttl2m, ttl) for ansttl
+			// and ttl = max(ttl8s, ttl) for xipsttl.
+			wantAnsTTL := max(ttl2m, tc.wantTTL)
+			for name, check := range map[string]struct {
+				got  time.Duration
+				want time.Duration
+			}{
+				"ansttl":  {got: gotAnsTTL, want: wantAnsTTL},
+				"xipsttl": {got: gotXipTTL, want: tc.wantTTL},
 			} {
-				if got < tc.wantTTL-time.Second || got > tc.wantTTL+time.Second {
-					t.Errorf("%s: got %s, want ~%s", name, got, tc.wantTTL)
+				if check.got < check.want-time.Second || check.got > check.want+time.Second {
+					t.Errorf("%s: got %s, want ~%s", name, check.got, check.want)
 				}
-				if got < ttl8s-time.Second {
-					t.Errorf("%s: %s below 8s floor", name, got)
+				if check.got < ttl8s-time.Second {
+					t.Errorf("%s: %s below 8s floor", name, check.got)
 				}
 			}
 		})

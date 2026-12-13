@@ -269,6 +269,9 @@ func TestProxyClientIP6(t *testing.T) {
 }
 
 func TestProxyClientIP4Live(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live network test in -short mode")
+	}
 	defer restoreDefaultURLs(t)()
 	skipWsForTesting = false
 	skipWarpForTesting = true
@@ -298,6 +301,9 @@ func TestProxyClientIP4Live(t *testing.T) {
 }
 
 func TestProxyClientIP6Live(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live network test in -short mode")
+	}
 	defer restoreDefaultURLs(t)()
 	skipWsForTesting = true
 	skipWarpForTesting = false
