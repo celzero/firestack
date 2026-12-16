@@ -43,17 +43,37 @@ func ip4to6(prefix64 *net.IPNet, ip4 net.IP) net.IP {
 		log.W("natpt: ip4to6: nil prefix64 for ip4(%v)", ip4)
 		return nil
 	}
+	v4 := ip4.To4()
+	if v4 == nil {
+		log.W("natpt: ip4to6: invalid ip4(%v)", ip4)
+		return nil
+	}
 	ip6 := make(net.IP, net.IPv6len)
 	copy(ip6, prefix64.IP.To16())
 	bitmask, _ := prefix64.Mask.Size()
 	startByte := bitmask / 8
 
-	if startByte+net.IPv4len > len(ip6) {
+	needed := startByte + net.IPv4len
+	if startByte <= 8 {
+		needed++
+	}
+	if needed > len(ip6) {
 		log.W("natpt: too long; cannot convert ip4(%v) / prefix64(%v) to ip6", ip4, prefix64)
 		return nil
 	}
 
-	copy(ip6[startByte:], ip4.To4())
+	for i := range net.IPv4len {
+		i6 := startByte + i
+		// skip byte 8, datatracker.ietf.org/doc/html/rfc6052#section-2.2
+		if i6 == 8 {
+			ip6[8] = 0
+			startByte++
+		}
+		ip6[startByte+i] = v4[i]
+	}
+	if bitmask/8 <= 8 {
+		ip6[8] = 0
+	}
 	return ip6
 }
 
