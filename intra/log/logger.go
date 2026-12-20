@@ -921,7 +921,7 @@ func (l *simpleLogger) emitlog(lvl LogLevel, key uint64, at int, msg string, arg
 			if n := l.skips[lvl].Load(); n > spammsgThreshold[lvl] {
 				swapped := l.skips[lvl].CompareAndSwap(n, 0)
 				if swapped && (cc || ll) {
-					spammsgs, spamslabs := l.fmtmsg(lvl, "spammy..."+file1+" %d msgs; dropped? %t", n, !spamConsole)
+					spammsgs, spamslabs := l.fmtmsg(lvl, "spammy...%s %d msgs; dropped? %t", file1, n, !spamConsole)
 					if ll {
 						for _, line := range spammsgs {
 							l.out(line)

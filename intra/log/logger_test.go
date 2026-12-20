@@ -7,10 +7,12 @@
 package log
 
 import (
+	"bytes"
 	"io"
 	golog "log"
 	"math/rand/v2"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -96,5 +98,30 @@ func BenchmarkLogCall(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestSpammySummaryFormatNoInjection(t *testing.T) {
+	l := NewLogger("spamtest")
+	l.SetLevel(WARN)
+	l.SetConsoleLevel(NONE)
+	l.SetCallerDepth(0)
+
+	var buf bytes.Buffer
+	l.o = golog.New(&buf, "", 0)
+	l.e = golog.New(&buf, "", 0)
+
+	// Force the spammy summary branch on the next WARN log call.
+	l.skips[WARN].Store(spammsgThreshold[WARN] + 1)
+
+	const tricky = "com: %s: for"
+	l.emitlog(WARN, nokey, callerat, tricky)
+
+	got := buf.String()
+	if !strings.Contains(got, "spammy..."+tricky+" ") {
+		t.Fatalf("expected literal %q in spammy summary, got %q", tricky, got)
+	}
+	if strings.Contains(got, "%!s(") || strings.Contains(got, "%!(MISSING)") {
+		t.Fatalf("format-string injection detected in spammy summary: %q", got)
 	}
 }
