@@ -260,6 +260,11 @@ func (m *ipmap) Add(hostOrIP string) *IPSet {
 
 func (m *ipmap) AddMany(host string, ips []netip.Addr) *IPSet {
 	s := m.get(host, AutoType)
+	// IPAddr sets represent a single immutable literal IP; short-circuit
+	// without invoking addAll (which reserves an error for direct misuse).
+	if s.typ == IPAddr {
+		return s
+	}
 	if err := s.addAll(ips...); err == nil {
 		log.I("ipmap: AddMany: adding %s", host)
 		m.revmap(host, s, nil)

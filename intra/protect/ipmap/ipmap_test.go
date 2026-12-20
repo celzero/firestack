@@ -193,3 +193,34 @@ func TestResolver(t *testing.T) {
 		t.Error("Fake dialer didn't run")
 	}
 }
+
+func TestAddManyImmutableIPAddr(t *testing.T) {
+	const lit = "2001:4860:4802:32::1b"
+	want := netip.MustParseAddr(lit)
+	extra := netip.MustParseAddr("192.0.2.99")
+
+	m := NewIPMapFor(&fakeResolver{})
+	s := m.AddMany(lit, []netip.Addr{extra})
+	if s.typ != IPAddr {
+		t.Fatalf("got typ %v, want IPAddr (%v)", s.typ, IPAddr)
+	}
+	ips := s.Addrs()
+	if len(ips) != 1 || ips[0] != want {
+		t.Fatalf("got Addrs %v after AddMany, want [%v]", ips, want)
+	}
+
+	// Empty slice must also leave the immutable IPAddr set unchanged.
+	s2 := m.AddMany(lit, nil)
+	if s2 != s {
+		t.Fatalf("expected AddMany to return the same IPAddr set instance")
+	}
+	ips2 := s2.Addrs()
+	if len(ips2) != 1 || ips2[0] != want {
+		t.Fatalf("got Addrs %v after empty AddMany, want [%v]", ips2, want)
+	}
+
+	// Direct addAll misuse on an IPAddr set must continue returning an error.
+	if err := s.addAll(extra); err == nil {
+		t.Fatal("expected direct addAll on IPAddr set to return an error")
+	}
+}
