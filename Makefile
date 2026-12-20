@@ -24,13 +24,13 @@ BUILD_OVERLAY=$(BUILDDIR)/overlay.json
 # github.com/golang/mobile/blob/a1d90793fc/cmd/gomobile/bind.go#L36
 GOBIND=bind -trimpath -v -x -a -javapkg com.celzero.firestack
 # -work: keep the temporary directory for debugging
-ANDROID23=-androidapi 23 -target=android -tags='android' -work
+ANDROID23=-androidapi 23 -target=android -tags='android,ts_omit_taildrop' -work
 # -tags debuglog to enable runtime crash logging output with "<< begin log" prefix
 # example debug log: github.com/golang/go/issues/69629#issuecomment-2389297820
 # build-time tags may be required in somecases
 # github.com/golang/go/blob/e2fef50def98/src/runtime/HACKING.md?plain=1#L524
 # github.com/golang/go/blob/e2fef50def98/src/runtime/debuglog.go#L63-L64
-ANDROID23_DEBUG=-androidapi 23 -target=android -tags='android,debuglog' -work
+ANDROID23_DEBUG=-androidapi 23 -target=android -tags='android,debuglog,ts_omit_taildrop' -work
 
 WINDOWS_BUILDDIR=$(BUILDDIR)/windows
 LINUX_BUILDDIR=$(BUILDDIR)/linux
@@ -62,7 +62,7 @@ ANDROID_BUILD_CMD=env GOTOOLCHAIN=local GODEBUG=cgocheck=0 PATH=$(GOBIN):$(PATH)
 ANDROID_DEBUG_BUILD_CMD=env GOTOOLCHAIN=local GODEBUG=cgocheck=0 PATH=$(GOBIN):$(PATH) CGO_LDFLAGS=$(CGO_LDFLAGS_DEBUG) $(GOMOBILE) $(GOBIND) $(ANDROID23_DEBUG) \
 				-overlay=$(BUILD_OVERLAY) -ldflags $(LDFLAGS_DEBUG)
 # exported pkgs
-INTRA_BUILD_CMD=$(IMPORT_PATH)/intra $(IMPORT_PATH)/intra/backend $(IMPORT_PATH)/intra/settings
+INTRA_BUILD_CMD=$(IMPORT_PATH)/intra $(IMPORT_PATH)/intra/backend $(IMPORT_PATH)/intra/settings $(IMPORT_PATH)/intra/tailscale
 
 $(BUILDDIR)/intra/tun2socks.aar: $(GOMOBILE) $(BUILD_OVERLAY)
 	mkdir -p $(BUILDDIR)/intra
