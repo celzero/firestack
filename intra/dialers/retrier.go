@@ -452,7 +452,7 @@ func (r *retrier) retryWriteReadLocked(buf []byte) (int, error) {
 	}
 
 	logedcond(readdone || writedone)("retrier: retryLocked: done! strat(%s; mult? %d %T) %s=>%s; write? %d/%d; closed r/w? %t/%t; rtt: %s, deadline r/w: %v/%v",
-		r.dialerID(), len(r.dialers), newConn, laddr(newConn), r.raddr, nw, len(r.tee), readdone, writedone, core.FmtPeriod(r.timeout), core.FmtTimeAsPeriod(r.readDeadline), core.FmtTimeAsPeriod(r.writeDeadline))
+		r.dialerID(), len(r.dialers), newConn, laddr(newConn), r.raddr, nw, len(r.tee), readdone, writedone, core.FmtPeriod(r.timeout), core.FmtTimeUntil(r.readDeadline), core.FmtTimeUntil(r.writeDeadline))
 
 	// all of buf was written to c
 	// require a response within a short timeout on r.conn (same as newConn)
@@ -496,7 +496,7 @@ func (r *retrier) Read(buf []byte) (n int, err error) {
 			err = errTLSHandshake
 		}
 		logeor(err, note)("retrier: read: %s: [%s<=%s]; (rtt: %s / read: %s / redo? %t); b: %d/%d (tee: %d); err: %v",
-			r.dialerID(), laddr(c), r.raddr, core.FmtPeriod(r.timeout), core.FmtTimeAsPeriod(r.readDeadline), redoForTls, n, len(buf), len(r.tee), err)
+			r.dialerID(), laddr(c), r.raddr, core.FmtPeriod(r.timeout), core.FmtTimeUntil(r.readDeadline), redoForTls, n, len(buf), len(r.tee), err)
 	} // else: needs retry as c == nil
 
 	note = log.D
@@ -542,7 +542,7 @@ func (r *retrier) Read(buf []byte) (n int, err error) {
 				_ = c.SetWriteDeadline(r.writeDeadline)
 			}
 			logeor(err, note)("retrier: read: %s: #%d + (mult? %d / %d) [%s<=%s]; rshortt: %s / rfullt: %s; b: %d/%d; err? %v",
-				r.dialerID(), r.retryCount, len(r.dialers), r.nextDialerIdx, laddr(c), r.raddr, core.FmtPeriod(r.timeout), core.FmtTimeAsPeriod(r.readDeadline), n, len(buf), err)
+				r.dialerID(), r.retryCount, len(r.dialers), r.nextDialerIdx, laddr(c), r.raddr, core.FmtPeriod(r.timeout), core.FmtTimeUntil(r.readDeadline), n, len(buf), err)
 			r.tee = nil // discard teed data
 			return
 		}

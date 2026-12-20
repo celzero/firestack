@@ -41,6 +41,15 @@ func FmtTimeAsPeriod(t time.Time) string {
 	return FmtPeriod(time.Since(t))
 }
 
+// FmtTimeUntil formats the duration remaining until t.
+// It returns "none" when t is the zero time (no deadline set).
+func FmtTimeUntil(t time.Time) string {
+	if t.IsZero() {
+		return "none"
+	}
+	return FmtPeriod(time.Until(t))
+}
+
 func FmtPeriod(d time.Duration) string {
 	p := ""
 	if d < 0 {
