@@ -102,6 +102,9 @@ func BenchmarkLogCall(b *testing.B) {
 }
 
 func TestSpammySummaryFormatNoInjection(t *testing.T) {
+	if runtime.GOOS == "android" {
+		t.Skip("out() writes to logcat on Android; capture is host-only")
+	}
 	l := NewLogger("spamtest")
 	l.SetLevel(WARN)
 	l.SetConsoleLevel(NONE)
