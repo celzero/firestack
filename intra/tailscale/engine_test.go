@@ -18,9 +18,16 @@
 package tailscale
 
 import (
+	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+
+	"tailscale.com/ipn"
 )
 
 func TestLoadOrCreateLogIdPersists(t *testing.T) {
@@ -71,5 +78,295 @@ func TestStateDirIsCreated(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("state dir not created: %v", err)
+	}
+}
+
+func TestPeerMatchesQuery(t *testing.T) {
+	tests := []struct {
+		name  string
+		host  string
+		dns   string
+		query string
+		want  bool
+	}{
+		{"exact host", "alma", "alma.tailnet.ts.net.", "alma", true},
+		{"exact dns", "alma", "alma.tailnet.ts.net.", "alma.tailnet.ts.net", true},
+		{"exact dns trailing dot", "alma", "alma.tailnet.ts.net.", "alma.tailnet.ts.net.", true},
+		{"case insensitive", "alma", "alma.tailnet.ts.net.", "ALMA.Tailnet.TS.net", true},
+		{"label boundary", "alma", "alma.tailnet.ts.net.", "alma.tailnet", true},
+		{"prefix is not a label", "alma-backup", "alma-backup.tailnet.ts.net.", "alma", false},
+		{"host prefix is not a label", "alma-backup", "alma-backup.tailnet.ts.net.", "alma-backup", true},
+		{"unrelated", "other", "other.example.com.", "alma", false},
+		{"empty query", "alma", "alma.tailnet.ts.net.", "", false},
+		{"partial label", "alma", "alma.tailnet.ts.net.", "alm", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := peerMatchesQuery(tt.host, tt.dns, tt.query); got != tt.want {
+				t.Fatalf("peerMatchesQuery(%q, %q, %q) = %v, want %v",
+					tt.host, tt.dns, tt.query, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExitNodePrefsDisable(t *testing.T) {
+	p := exitNodePrefs("", "")
+	if !p.ExitNodeIDSet || p.Prefs.ExitNodeID != "" {
+		t.Fatalf("disable: ExitNodeIDSet=%v ExitNodeID=%q", p.ExitNodeIDSet, p.Prefs.ExitNodeID)
+	}
+	if !p.ExitNodeIPSet || p.Prefs.ExitNodeIP.IsValid() {
+		t.Fatalf("disable: ExitNodeIPSet=%v ExitNodeIP=%v", p.ExitNodeIPSet, p.Prefs.ExitNodeIP)
+	}
+	if !p.AutoExitNodeSet || p.Prefs.AutoExitNode != "" {
+		t.Fatalf("disable: AutoExitNodeSet=%v AutoExitNode=%q", p.AutoExitNodeSet, p.Prefs.AutoExitNode)
+	}
+}
+
+func TestExitNodePrefsAutoAny(t *testing.T) {
+	for _, in := range []string{AutoAnyExitNode, "AUTO:ANY"} {
+		p := exitNodePrefs(in, AutoAnyExitNode)
+		if !p.AutoExitNodeSet || p.Prefs.AutoExitNode != ipn.AnyExitNode {
+			t.Fatalf("%q: AutoExitNodeSet=%v AutoExitNode=%q", in, p.AutoExitNodeSet, p.Prefs.AutoExitNode)
+		}
+		if p.ExitNodeIDSet {
+			t.Fatalf("%q: ExitNodeIDSet must stay unset for auto exit node", in)
+		}
+		if !p.ExitNodeIPSet || p.Prefs.ExitNodeIP.IsValid() {
+			t.Fatalf("%q: ExitNodeIPSet=%v ExitNodeIP=%v", in, p.ExitNodeIPSet, p.Prefs.ExitNodeIP)
+		}
+	}
+}
+
+func TestExitNodePrefsExplicitID(t *testing.T) {
+	p := exitNodePrefs("alma", "n12345")
+	if !p.ExitNodeIDSet || string(p.Prefs.ExitNodeID) != "n12345" {
+		t.Fatalf("id: ExitNodeIDSet=%v ExitNodeID=%q", p.ExitNodeIDSet, p.Prefs.ExitNodeID)
+	}
+	if !p.ExitNodeIPSet || p.Prefs.ExitNodeIP.IsValid() {
+		t.Fatalf("id: ExitNodeIPSet=%v ExitNodeIP=%v", p.ExitNodeIPSet, p.Prefs.ExitNodeIP)
+	}
+	if !p.AutoExitNodeSet || p.Prefs.AutoExitNode != "" {
+		t.Fatalf("id: AutoExitNodeSet=%v AutoExitNode=%q", p.AutoExitNodeSet, p.Prefs.AutoExitNode)
+	}
+}
+
+func TestExitNodePrefsExplicitIP(t *testing.T) {
+	const ip = "100.64.0.7"
+	p := exitNodePrefs(ip, ip)
+	if !p.ExitNodeIPSet || p.Prefs.ExitNodeIP != netip.MustParseAddr(ip) {
+		t.Fatalf("ip: ExitNodeIPSet=%v ExitNodeIP=%v", p.ExitNodeIPSet, p.Prefs.ExitNodeIP)
+	}
+	if !p.ExitNodeIDSet || p.Prefs.ExitNodeID != "" {
+		t.Fatalf("ip: ExitNodeIDSet=%v ExitNodeID=%q", p.ExitNodeIDSet, p.Prefs.ExitNodeID)
+	}
+	if !p.AutoExitNodeSet || p.Prefs.AutoExitNode != "" {
+		t.Fatalf("ip: AutoExitNodeSet=%v AutoExitNode=%q", p.AutoExitNodeSet, p.Prefs.AutoExitNode)
+	}
+}
+
+func TestRotatingWriterRotates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "engine.log")
+	w, err := newRotatingWriter(path, 100)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	defer w.Close()
+
+	chunk := []byte(strings.Repeat("a", 60))
+	if n, err := w.Write(chunk); err != nil || n != len(chunk) {
+		t.Fatalf("first write: n=%d err=%v", n, err)
+	}
+	if _, err := os.Stat(path + ".1"); !os.IsNotExist(err) {
+		t.Fatalf("rotated before threshold: %v", err)
+	}
+
+	if n, err := w.Write(chunk); err != nil || n != len(chunk) {
+		t.Fatalf("second write: n=%d err=%v", n, err)
+	}
+	rotated, err := os.ReadFile(path + ".1")
+	if err != nil {
+		t.Fatalf("read rotated: %v", err)
+	}
+	if string(rotated) != string(chunk) {
+		t.Fatalf("rotated content = %q, want %q", rotated, chunk)
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read current: %v", err)
+	}
+	if string(current) != string(chunk) {
+		t.Fatalf("current content = %q, want %q", current, chunk)
+	}
+
+	if _, err := w.Write([]byte("tail")); err != nil {
+		t.Fatalf("write after rotation: %v", err)
+	}
+	current, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read current after tail: %v", err)
+	}
+	if !strings.HasSuffix(string(current), "tail") {
+		t.Fatalf("current content %q missing tail write", current)
+	}
+}
+
+func TestRotatingWriterConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "engine.log")
+	w, err := newRotatingWriter(path, 1024)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+
+	payload := []byte(strings.Repeat("x", 16))
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if n, err := w.Write(payload); err != nil || n != len(payload) {
+					t.Errorf("concurrent write: n=%d err=%v", n, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	for _, p := range []string{path, path + ".1"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if fi.Size() == 0 {
+			t.Fatalf("%s is empty after concurrent writes", p)
+		}
+	}
+}
+
+func TestConnSetTracksAndRemoves(t *testing.T) {
+	set := &connSet{}
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	tc := &trackedConn{Conn: conn, set: set}
+	if !set.add(tc) {
+		t.Fatal("add failed on open set")
+	}
+	if got := set.count(); got != 1 {
+		t.Fatalf("count = %d, want 1", got)
+	}
+	if err := tc.Close(); err != nil {
+		t.Fatalf("close tracked conn: %v", err)
+	}
+	if got := set.count(); got != 0 {
+		t.Fatalf("count after close = %d, want 0", got)
+	}
+}
+
+func TestConnSetCloseAll(t *testing.T) {
+	set := &connSet{}
+	conn, peer := net.Pipe()
+	tc := &trackedConn{Conn: conn, set: set}
+	if !set.add(tc) {
+		t.Fatal("add failed on open set")
+	}
+	set.closeAll()
+	if got := set.count(); got != 0 {
+		t.Fatalf("count after closeAll = %d, want 0", got)
+	}
+	buf := make([]byte, 1)
+	if _, err := peer.Read(buf); err == nil {
+		t.Fatal("peer read succeeded, want closed pipe")
+	}
+	peer.Close()
+
+	other, otherPeer := net.Pipe()
+	defer otherPeer.Close()
+	if set.add(&trackedConn{Conn: other, set: set}) {
+		t.Fatal("add succeeded on closed set")
+	}
+	other.Close()
+}
+
+func TestTrackingListenerTracksAcceptedConns(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	set := &connSet{}
+	ln := &trackingListener{Listener: raw, conns: set}
+	defer ln.Close()
+
+	type accepted struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan accepted, 1)
+	accept := func() {
+		c, err := ln.Accept()
+		ch <- accepted{c, err}
+	}
+
+	go accept()
+	client1, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatalf("dial 1: %v", err)
+	}
+	a := <-ch
+	if a.err != nil {
+		t.Fatalf("accept 1: %v", a.err)
+	}
+	if got := set.count(); got != 1 {
+		t.Fatalf("count after accept = %d, want 1", got)
+	}
+	a.conn.Close()
+	if got := set.count(); got != 0 {
+		t.Fatalf("count after conn close = %d, want 0", got)
+	}
+	client1.Close()
+
+	go accept()
+	client2, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatalf("dial 2: %v", err)
+	}
+	a = <-ch
+	if a.err != nil {
+		t.Fatalf("accept 2: %v", a.err)
+	}
+	set.closeAll()
+	if got := set.count(); got != 0 {
+		t.Fatalf("count after closeAll = %d, want 0", got)
+	}
+	client2.Close()
+
+	go accept()
+	client3, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatalf("dial 3: %v", err)
+	}
+	a = <-ch
+	if a.err == nil {
+		a.conn.Close()
+		t.Fatal("accept succeeded after closeAll, want rejection")
+	}
+	if !errors.Is(a.err, net.ErrClosed) {
+		t.Fatalf("accept error = %v, want net.ErrClosed", a.err)
+	}
+	client3.Close()
+}
+
+func TestStopIdempotentOnUnstartedEngine(t *testing.T) {
+	e := &Engine{}
+	e.Stop()
+	if !e.stopped {
+		t.Fatal("Stop on unstarted engine must mark it stopped")
+	}
+	e.Stop() // must not panic or block
+	if err := e.Start("", "", ""); err == nil || !strings.Contains(err.Error(), "engine already stopped") {
+		t.Fatalf("Start after Stop = %v, want engine already stopped", err)
 	}
 }

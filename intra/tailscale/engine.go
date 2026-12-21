@@ -38,6 +38,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -128,6 +129,10 @@ type Engine struct {
 
 	dnsUdp net.PacketConn
 	dnsTcp net.Listener
+
+	// conns tracks accepted SOCKS5 and DNS TCP connections so Stop can
+	// unblock their reads instead of hanging on shutdown.
+	conns connSet
 
 	started bool
 	stopped bool
@@ -267,8 +272,16 @@ func NewEngine(stateDir string, cb Callback) (*Engine, error) {
 // authKey, if non-empty, authenticates non-interactively; otherwise the
 // engine lands in NeedsLogin and LoginInteractive triggers the URL flow.
 func (e *Engine) Start(hostname, controlURL, authKey string) error {
+	var msgs []string
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer func() {
+		e.mu.Unlock()
+		// Deliver callbacks only after e.mu is released: a callback may call
+		// back into StatusJSON, CurrentState, or Stop, which take e.mu.
+		for _, msg := range msgs {
+			e.reportErr("%s", msg)
+		}
+	}()
 	if e.started {
 		return fmt.Errorf("engine already started")
 	}
@@ -303,7 +316,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		p.ControlURLSet = true
 		p.Prefs.ControlURL = controlURL
 		if _, err := e.lb.EditPrefs(p); err != nil {
-			e.reportErr("enforce control URL: %v", err)
+			msgs = append(msgs, fmt.Sprintf("enforce control URL: %v", err))
 		}
 	}
 
@@ -315,7 +328,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 	// consumed and the node re-authorizes.
 	if authKey != "" {
 		if err := e.lb.StartLoginInteractive(context.Background()); err != nil {
-			e.reportErr("auth-key login: %v", err)
+			msgs = append(msgs, fmt.Sprintf("auth-key login: %v", err))
 		}
 	}
 
@@ -350,28 +363,42 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		return c, nil
 	}
 
-	if err := e.ns.Start(e.lb); err != nil {
+	// Acquire the remaining fallible resources before starting netstack:
+	// netstack.Start panics if it runs twice, so once it has started every
+	// later failure must tear the engine down rather than leave it
+	// half-started. Before that point, release what was acquired and allow a
+	// retry.
+	user, pass, err := randomCreds()
+	if err != nil {
 		cancel()
-		return fmt.Errorf("netstack start: %w", err)
+		return fmt.Errorf("socks5 creds: %w", err)
 	}
-
-	// loopback SOCKS5 server, as tailscaled --socks5-server; Rethink's
+	// loopback SOCKS5 listener, as tailscaled --socks5-server; Rethink's
 	// proxy chain dials it via the socks5:// scheme
 	ln, err := net.Listen("tcp", Socks5Addr)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("socks5 listen: %w", err)
 	}
-	e.socksLn = ln
-	e.cancel = cancel
 
-	user, pass, err := randomCreds()
-	if err != nil {
+	if err := e.ns.Start(e.lb); err != nil {
 		ln.Close()
 		cancel()
-		return fmt.Errorf("socks5 creds: %w", err)
+		return fmt.Errorf("netstack start: %w", err)
 	}
+
+	e.socksLn = ln
 	e.socksUser, e.socksPass = user, pass
+	e.cancel = cancel
+
+	// From here on netstack is running and cannot be started again: any
+	// failure must dispose of every resource and mark the engine stopped so
+	// a later Start returns "engine already stopped" instead of panicking.
+	failAfterStart := func(format string, args ...any) error {
+		e.closeLocked()
+		e.stopped = true
+		return fmt.Errorf(format, args...)
+	}
 
 	socksSrv := &socks5.Server{
 		Logf:     logger.WithPrefix(log.Printf, "ts-socks5: "),
@@ -379,19 +406,20 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		Username: user,
 		Password: pass,
 	}
+	socksLn := &trackingListener{Listener: ln, conns: &e.conns}
 	go func() {
-		if err := socksSrv.Serve(ln); err != nil {
+		// net.ErrClosed is the expected result of Stop closing the listener.
+		if err := socksSrv.Serve(socksLn); err != nil && !errors.Is(err, net.ErrClosed) {
 			e.reportErr("socks5 server exited: %v", err)
 		}
 	}()
 
 	go e.watchNotifications(ctx)
 
-	// loopback DNS relay; best-effort: without it MagicDNS-suffixed queries
-	// have no firestack transport to land on, but the socks5 data path is
-	// unaffected
+	// loopback DNS relay; without it MagicDNS-suffixed queries have no
+	// firestack transport to land on, so treat a failure as fatal.
 	if err := e.startDNSRelay(ctx); err != nil {
-		e.reportErr("dns relay: %v", err)
+		return failAfterStart("dns relay: %w", err)
 	}
 
 	e.started = true
@@ -420,19 +448,41 @@ func (e *Engine) Logout() error {
 	return e.lb.Logout(context.Background(), ipnauth.Self)
 }
 
-// Stop shuts the engine down. The instance cannot be reused afterwards.
+// Stop shuts the engine down. It is safe to call more than once and on an
+// engine that was never started. The instance cannot be reused afterwards.
 func (e *Engine) Stop() {
+	var msgs []string
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.started || e.stopped {
+	defer func() {
+		e.mu.Unlock()
+		// Deliver callbacks only after e.mu is released: a callback may call
+		// back into StatusJSON, CurrentState, or Stop, which take e.mu.
+		for _, msg := range msgs {
+			e.reportErr("%s", msg)
+		}
+	}()
+	if e.stopped {
 		return
 	}
-	p := &ipn.MaskedPrefs{}
-	p.WantRunningSet = true
-	p.Prefs.WantRunning = false
-	if _, err := e.lb.EditPrefs(p); err != nil {
-		e.reportErr("stop: %v", err)
+	e.stopped = true
+	if e.started && e.lb != nil {
+		p := &ipn.MaskedPrefs{}
+		p.WantRunningSet = true
+		p.Prefs.WantRunning = false
+		if _, err := e.lb.EditPrefs(p); err != nil {
+			msgs = append(msgs, fmt.Sprintf("stop: %v", err))
+		}
 	}
+	e.closeLocked()
+	e.started = false
+	log.Printf("ts-engine: stopped")
+}
+
+// closeLocked releases every resource the engine may hold, in dependency
+// order: listeners first (so no new work arrives), then in-flight connections,
+// the start context, netstack, and finally the backend. It is safe on a
+// partially started engine. e.mu must be held.
+func (e *Engine) closeLocked() {
 	if e.socksLn != nil {
 		e.socksLn.Close()
 		e.socksLn = nil
@@ -445,13 +495,19 @@ func (e *Engine) Stop() {
 		e.dnsTcp.Close()
 		e.dnsTcp = nil
 	}
+	e.conns.closeAll()
 	if e.cancel != nil {
 		e.cancel()
+		e.cancel = nil
 	}
-	e.lb.Shutdown()
-	e.started = false
-	e.stopped = true
-	log.Printf("ts-engine: stopped")
+	// Close netstack before the backend so its gVisor goroutines exit while
+	// the backend that feeds them is still alive.
+	if e.ns != nil {
+		e.ns.Close()
+	}
+	if e.lb != nil {
+		e.lb.Shutdown()
+	}
 }
 
 // SetExitNode routes proxied traffic via an exit node. idOrIP may be:
@@ -468,15 +524,37 @@ func (e *Engine) SetExitNode(idOrIP string) error {
 	}
 	// resolve node names (e.g. "alma") to stable IDs via the peers list
 	resolved := e.resolveExitNodeLocked(idOrIP)
+	if _, err := e.lb.EditPrefs(exitNodePrefs(idOrIP, resolved)); err != nil {
+		return fmt.Errorf("set exit node: %w", err)
+	}
+	return nil
+}
+
+// exitNodePrefs builds the MaskedPrefs for SetExitNode. idOrIP is the raw
+// caller input; resolved is the peer stable ID or IP it resolved to.
+func exitNodePrefs(idOrIP, resolved string) *ipn.MaskedPrefs {
 	p := &ipn.MaskedPrefs{}
+	// Always clear ExitNodeIP: a previously saved pre-netmap ExitNodeIP
+	// would otherwise re-enable exit routing later. ExitNodeIP takes
+	// precedence over ExitNodeID in tailscaled.
+	p.ExitNodeIPSet = true
+	p.Prefs.ExitNodeIP = netip.Addr{}
 	switch {
 	case idOrIP == "":
 		p.ExitNodeIDSet = true
 		p.Prefs.ExitNodeID = ""
+		// Auto selection takes precedence over ExitNodeID/IP, so it must
+		// be explicitly cleared when switching away from auto:any.
+		p.AutoExitNodeSet = true
+		p.Prefs.AutoExitNode = ""
 	case strings.EqualFold(idOrIP, AutoAnyExitNode):
-		p.ExitNodeIDSet = true
-		p.Prefs.ExitNodeID = tailcfg.StableNodeID(AutoAnyExitNode)
+		// AutoExitNode takes precedence over ExitNodeID/IP; leave
+		// ExitNodeIDSet unset so the backend resolves the node itself.
+		p.AutoExitNodeSet = true
+		p.Prefs.AutoExitNode = ipn.AnyExitNode
 	default:
+		p.AutoExitNodeSet = true
+		p.Prefs.AutoExitNode = ""
 		if addr, err := netip.ParseAddr(resolved); err == nil {
 			p.ExitNodeIPSet = true
 			p.Prefs.ExitNodeIP = addr
@@ -487,10 +565,7 @@ func (e *Engine) SetExitNode(idOrIP string) error {
 			p.Prefs.ExitNodeID = tailcfg.StableNodeID(resolved)
 		}
 	}
-	if _, err := e.lb.EditPrefs(p); err != nil {
-		return fmt.Errorf("set exit node: %w", err)
-	}
-	return nil
+	return p
 }
 
 // resolveExitNodeLocked resolves a node name to its StableID using the peers
@@ -503,20 +578,37 @@ func (e *Engine) resolveExitNodeLocked(nameOrIP string) string {
 	if st == nil {
 		return nameOrIP
 	}
-	lower := strings.ToLower(nameOrIP)
 	for _, p := range st.Peer {
 		if p == nil {
 			continue
 		}
-		if strings.ToLower(p.HostName) == lower {
-			return string(p.ID)
-		}
-		dnsBase := strings.TrimSuffix(p.DNSName, ".")
-		if strings.ToLower(dnsBase) == lower || strings.HasPrefix(strings.ToLower(p.DNSName), lower) {
+		if peerMatchesQuery(p.HostName, p.DNSName, nameOrIP) {
 			return string(p.ID)
 		}
 	}
 	return nameOrIP
+}
+
+// normalizePeerName lower-cases a host or DNS name and strips one trailing
+// dot so "Alma.Example.ts.net." and "alma.example.ts.net" compare equal.
+func normalizePeerName(s string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+}
+
+// peerMatchesQuery reports whether query names the peer with the given
+// hostname and MagicDNS name. DNS names match exactly or on a DNS label
+// boundary only: "alma" matches "alma.tailnet.ts.net" but must not match
+// "alma-backup.tailnet.ts.net".
+func peerMatchesQuery(hostName, dnsName, query string) bool {
+	q := normalizePeerName(query)
+	if q == "" {
+		return false
+	}
+	if normalizePeerName(hostName) == q {
+		return true
+	}
+	dns := normalizePeerName(dnsName)
+	return dns == q || strings.HasPrefix(dns, q+".")
 }
 
 // SetAdvertiseRoutes sets the comma-separated CIDRs this node advertises as
@@ -696,18 +788,12 @@ func (e *Engine) ResolveExitNode(nameOrIP string) string {
 	if _, err := netip.ParseAddr(nameOrIP); err == nil {
 		return nameOrIP
 	}
-	lower := strings.ToLower(nameOrIP)
 	for _, p := range st.Peer {
 		if p == nil {
 			continue
 		}
-		// match hostname
-		if strings.ToLower(p.HostName) == lower {
-			return string(p.ID)
-		}
-		// match DNSName (e.g. "alma.alma.n.")
-		dnsBase := strings.TrimSuffix(p.DNSName, ".")
-		if strings.ToLower(dnsBase) == lower || strings.HasPrefix(strings.ToLower(p.DNSName), lower) {
+		// match hostname or DNSName (e.g. "alma.alma.n.")
+		if peerMatchesQuery(p.HostName, p.DNSName, nameOrIP) {
 			return string(p.ID)
 		}
 	}
@@ -774,9 +860,87 @@ func (e *Engine) startDNSRelay(ctx context.Context) error {
 		tcpLn.Close()
 	}()
 	go e.serveDNSUDP(ctx, udpLn)
-	go e.serveDNSTCP(ctx, tcpLn)
+	go e.serveDNSTCP(ctx, &trackingListener{Listener: tcpLn, conns: &e.conns})
 	log.Printf("ts-dns: serving %s via dns.Manager", DNSAddr)
 	return nil
+}
+
+// connSet tracks open connections so they can be force-closed on shutdown.
+// The zero value is ready to use.
+type connSet struct {
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
+}
+
+// add starts tracking conn. It reports false (and tracks nothing) once the
+// set has been closed.
+func (c *connSet) add(conn net.Conn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if c.conns == nil {
+		c.conns = make(map[net.Conn]struct{})
+	}
+	c.conns[conn] = struct{}{}
+	return true
+}
+
+func (c *connSet) remove(conn net.Conn) {
+	c.mu.Lock()
+	delete(c.conns, conn)
+	c.mu.Unlock()
+}
+
+// closeAll closes every tracked connection and rejects future ones.
+func (c *connSet) closeAll() {
+	c.mu.Lock()
+	c.closed = true
+	conns := c.conns
+	c.conns = nil
+	c.mu.Unlock()
+	for conn := range conns {
+		conn.Close()
+	}
+}
+
+func (c *connSet) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.conns)
+}
+
+// trackedConn unregisters itself from its connSet on Close.
+type trackedConn struct {
+	net.Conn
+	set  *connSet
+	once sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() { c.set.remove(c) })
+	return c.Conn.Close()
+}
+
+// trackingListener registers every accepted connection in conns.
+type trackingListener struct {
+	net.Listener
+	conns *connSet
+}
+
+func (l *trackingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tc := &trackedConn{Conn: conn, set: l.conns}
+	if !l.conns.add(tc) {
+		conn.Close()
+		return nil, net.ErrClosed
+	}
+	return tc, nil
 }
 
 func (e *Engine) serveDNSUDP(ctx context.Context, pc net.PacketConn) {
@@ -924,18 +1088,93 @@ func deadLogID() logid.PrivateID {
 	return id
 }
 
-// setupPersistentLog tees the default logger into a rotating file so engine
-// diagnostics survive Rethink's small in-memory console ring.
+// engineLogMaxBytes caps engine.log before it rotates to engine.log.1.
+const engineLogMaxBytes = 2 << 20 // 2 MiB
+
+// setupPersistentLog tees the default logger into a size-aware rotating file
+// so engine diagnostics survive Rethink's small in-memory console ring.
 func setupPersistentLog(path string) {
-	const maxBytes = 2 << 20 // 2 MiB; truncate when doubled over half
-	if fi, err := os.Stat(path); err == nil && fi.Size() > maxBytes/2 {
+	if fi, err := os.Stat(path); err == nil && fi.Size() >= engineLogMaxBytes {
+		os.Remove(path + ".1")
 		os.Rename(path, path+".1")
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	rw, err := newRotatingWriter(path, engineLogMaxBytes)
 	if err != nil {
 		return
 	}
-	log.SetOutput(io.MultiWriter(os.Stderr, f))
+	log.SetOutput(io.MultiWriter(os.Stderr, rw))
+}
+
+// rotatingWriter is a mutex-protected io.Writer that renames path to path.1
+// once maxBytes would be exceeded, then keeps writing to a fresh path.
+type rotatingWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	file     *os.File
+	size     int64
+}
+
+func newRotatingWriter(path string, maxBytes int64) (*rotatingWriter, error) {
+	w := &rotatingWriter{path: path, maxBytes: maxBytes}
+	if err := w.openLocked(); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// openLocked opens (or reopens) the log file and seeds the current size.
+func (w *rotatingWriter) openLocked() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	w.file = f
+	w.size = fi.Size()
+	return nil
+}
+
+func (w *rotatingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return 0, os.ErrClosed
+	}
+	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
+		if err := w.rotateLocked(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+// rotateLocked moves the current file aside and starts a new one.
+func (w *rotatingWriter) rotateLocked() error {
+	w.file.Close()
+	w.file = nil
+	os.Remove(w.path + ".1")
+	if err := os.Rename(w.path, w.path+".1"); err != nil {
+		return err
+	}
+	return w.openLocked()
+}
+
+func (w *rotatingWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
 }
 
 // loadOrCreateLogID returns a stable private log ID persisted under stateDir.
