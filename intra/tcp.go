@@ -155,7 +155,7 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 		} else {
 			err = core.JoinErr(errTcpFirewalled, err)
 		}
-		if shouldStallBlockedTCP(dst, h.isDNS(dst)) {
+		if shouldStallBlockedTCP(dst) {
 			core.Go("tcp.stall."+fid, func() {
 				defer clos(gconn)
 				defer h.queueSummary(smm.done(err))
@@ -164,10 +164,12 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 					cid, src, dst, domains, realips, uid, secs, err)
 			})
 		} else {
-			clos(gconn)
-			h.queueSummary(smm.done(err))
-			log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; no stall; err %v",
-				cid, src, dst, domains, realips, uid, err)
+			core.Go("tcp.nostall."+fid, func() {
+				defer clos(gconn)
+				defer h.queueSummary(smm.done(err))
+				log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; no stall; err %v",
+					cid, src, dst, domains, realips, uid, err)
+			})
 		}
 		return
 	}
@@ -251,13 +253,14 @@ func sameFamily(a, b netip.Addr) bool {
 	return a.Is4() == b.Is4()
 }
 
-// shouldStallBlockedTCP returns false for DoT (port 853) and tunnel DNS probes
-// so Android Private DNS ("Automatic") fallback to port 53 is not stalled.
-func shouldStallBlockedTCP(target netip.AddrPort, isDNS bool) bool {
+// shouldStallBlockedTCP returns false only for DoT (port 853) so Android
+// Private DNS ("Automatic") probes fail fast instead of stalling fallback to
+// plain DNS. Port-53 DNS and all other blocked flows keep stall() enabled.
+func shouldStallBlockedTCP(target netip.AddrPort) bool {
 	if !target.IsValid() {
 		return true
 	}
-	return target.Port() != 853 && !isDNS
+	return target.Port() != 853
 }
 
 // Proxy implements netstack.GTCPConnHandler
@@ -310,7 +313,7 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		} else {
 			err = errTcpFirewalled
 		}
-		if shouldStallBlockedTCP(target, h.isDNS(target)) {
+		if shouldStallBlockedTCP(target) {
 			core.Go("tcp.stall."+fid, func() {
 				defer clos(gconn)
 				defer h.queueSummary(smm.done(err))
@@ -319,10 +322,12 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 					cid, src, target, domains, realips, uid, secs)
 			})
 		} else {
-			clos(gconn)
-			h.queueSummary(smm.done(err))
-			log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s; no stall",
-				cid, src, target, domains, realips, uid)
+			core.Go("tcp.nostall."+fid, func() {
+				defer clos(gconn)
+				defer h.queueSummary(smm.done(err))
+				log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s; no stall",
+					cid, src, target, domains, realips, uid)
+			})
 		}
 		return deny
 	}
