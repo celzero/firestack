@@ -20,10 +20,10 @@ import (
 	"errors"
 	"maps"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 
-	"github.com/celzero/firestack/intra/core"
 	"github.com/celzero/firestack/intra/dialers"
 	"github.com/celzero/firestack/intra/dnsx"
 	"github.com/celzero/firestack/intra/log"
@@ -32,6 +32,8 @@ import (
 	"github.com/celzero/firestack/intra/xdns"
 	"github.com/miekg/dns"
 )
+
+const local464PrefixStr = "64:ff9b:1:fffe::/96"
 
 var (
 	rfc7050WKA1 = net.IPv4(192, 0, 0, 170)
@@ -87,7 +89,7 @@ func newDns64(ctx context.Context) *dns64 {
 	dialers.IPChanges().On(ctx, func(_ string) {
 		d.pauseOrResume()
 	})
-	core.Gx("dns64.init", d.init)
+	d.init()
 	return d
 }
 
@@ -130,6 +132,9 @@ func (d *dns64) pauseOrResume() {
 			dormant := d.allIP64s()
 			log.I("dns64: flow: pt(%d) has6(%t) has4(%t); resuming %d resolver(s)...", pt, has6, has4, len(dormant))
 			for id := range dormant {
+				if id == dnsx.Local464Resolver {
+					continue
+				}
 				readded := d.AddResolver(id)
 				logwif(!readded)("dns64: re-add resolver(%s); ok? %t", id, readded)
 			}
@@ -259,6 +264,10 @@ func (d *dns64) RemoveResolver(id string) bool {
 // datatracker.ietf.org/doc/html/draft-ietf-dnsop-svcb-https-10#section-7.4
 func (d *dns64) eval(network string, force64 bool, ansin *dns.Msg, r, uid string) *dns.Msg {
 	qname := xdns.QName(ansin)
+	if strings.EqualFold(strings.TrimSuffix(qname, "."), strings.TrimSuffix(dnsx.Rfc7050WKN, ".")) {
+		log.D("dns64: skip rfc7050 discovery query(%s) on %s[%s]", qname, r, uid)
+		return nil
+	}
 	// if question is AAAA, then answer must have AAAA; for example CNAME,
 	// records pointing no where must not be considered as AAAA answers
 	// but instead must be sent to DNS64 for translation
@@ -401,6 +410,9 @@ func (d *dns64) ofStdlib() error {
 }
 
 func (d *dns64) ofLocal464() error {
+	if len(d.get(dnsx.Local464Resolver)) > 0 {
+		return nil
+	}
 	d.register(dnsx.Local464Resolver)
 	// send a copy of localip64 as d.add mutates its entries in-place
 	// this addr64, hopefully, isn't used by any other dns world-wide
@@ -477,6 +489,13 @@ func (d *dns64) addNat64Prefix(id string, ipxx net.IPNet) error {
 		return errEmpty
 	}
 
+	// ipxx.String -> 64:ff9b:1::/mask
+	ipxxstr := ipxx.String()
+	if id != dnsx.Local464Resolver && strings.EqualFold(ipxxstr, local464PrefixStr) {
+		log.W("dns64: reject local464 prefix [%s] for non-local resolver(%s)", ipxxstr, id)
+		return nil
+	}
+
 	d.Lock()
 	defer d.Unlock()
 
@@ -487,8 +506,6 @@ func (d *dns64) addNat64Prefix(id string, ipxx net.IPNet) error {
 		return errNoSuchServer
 	}
 
-	// ipxx.String -> 64:ff9b:1::/mask
-	ipxxstr := ipxx.String()
 	_, exists := uniq[ipxxstr]
 	if !exists {
 		ip64 = append(ip64, ipxx)

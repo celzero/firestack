@@ -1829,6 +1829,15 @@ func (h *wgtun) listener(op wg.PktDir, err error) (ended bool) {
 		return
 	}
 
+	if op == wg.Con && errors.Is(err, errNoSuitableAddress) {
+		// Local target-family mismatch (e.g. IPv6 dial on v4-only WG);
+		// do not poison tunnel health status (TOK => TKO).
+		if log.Verbose {
+			log.V("wg: %s listener: %s; status %s; ignoring family mismatch: %v", h.tag(), op, pxstatus(cur), err)
+		}
+		return
+	}
+
 	why := ""
 
 	defer func() {
@@ -1838,9 +1847,15 @@ func (h *wgtun) listener(op wg.PktDir, err error) (ended bool) {
 		if !updatedlatest {
 			updatedlatest = h.status.CompareAndSwap(cur, s)
 		}
-		if log.Debug || !updatedlatest {
-			logeif(!updatedlatest)("wg: %s listener: %s; status %s => %s; transition? %t, statusupdated? %t, why: %s",
-				h.tag(), op, pxstatus(cur), pxstatus(s), cur != s, !updatedlatest, why)
+		if !updatedlatest {
+			log.E("wg: %s listener: %s; status %s => %s; transition? %t, statusupdated? %t, why: %s",
+				h.tag(), op, pxstatus(cur), pxstatus(s), cur != s, updatedlatest, why)
+		} else if cur != s {
+			log.D("wg: %s listener: %s; status %s => %s; transition? %t, why: %s",
+				h.tag(), op, pxstatus(cur), pxstatus(s), true, why)
+		} else if log.Verbose {
+			log.VV("wg: %s listener: %s; status %s => %s; transition? %t, why: %s",
+				h.tag(), op, pxstatus(cur), pxstatus(s), false, why)
 		}
 	}()
 

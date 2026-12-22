@@ -1527,8 +1527,13 @@ func (t *dnsgateway) q(t1, t2 Transport, preset []netip.Addr, origin, network, s
 	smm.QName = qname
 	smm.QType = qtyp
 
+	// skip dns64 synthesis for RFC 7050 ipv4only.arpa discovery queries
+	isRfc7050 := strings.EqualFold(strings.TrimSuffix(qname, "."), strings.TrimSuffix(Rfc7050WKN, "."))
 	// if usefixed is true, then d64 is no-op, as preset fixed ip does have ipv6
-	ans64 := t.dns64.D64(network, t1.ID(), oguid, ansin) // ans64 may be nil if no D64 or error
+	var ans64 *dns.Msg
+	if !isRfc7050 {
+		ans64 = t.dns64.D64(network, t1.ID(), oguid, ansin) // ans64 may be nil if no D64 or error
+	}
 	if ans64 != nil {
 		if log.Debug {
 			log.D4(smm.FID, "alg: %s<>%s:%s[%s] (fid: %s) %d dns64; dnssec? %t; s/ans(%d)/ans64(%d)",

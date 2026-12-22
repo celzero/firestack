@@ -340,3 +340,91 @@ func TestAddResolverUnderlayUsesSystemTransportOnResume(t *testing.T) {
 		}
 	})
 }
+
+func TestEvalSkipsRfc7050Discovery(t *testing.T) {
+	d := newTestDns64()
+	if err := d.ofLocal464(); err != nil {
+		t.Fatalf("ofLocal464: %v", err)
+	}
+	d.kickstart(&mockMapper{
+		lookupFn: func(q *dns.Msg, uid string, tids ...string) (*dns.Msg, error) {
+			t.Fatalf("unexpected lookup for %+v", q.Question)
+			return nil, nil
+		},
+	})
+
+	ipv4onlyArpaAAAAMsg := new(dns.Msg)
+	ipv4onlyArpaAAAAMsg.SetQuestion(dnsx.Rfc7050WKN, dns.TypeAAAA)
+	ipv4onlyArpaAAAAMsg.Response = true
+	ipv4onlyArpaAAAAMsg.Id = 0x5678
+
+	if got := d.eval("udp", true, ipv4onlyArpaAAAAMsg, dnsx.System, "0"); got != nil {
+		t.Fatalf("eval(ipv4only.arpa, force64=true) = %v, want nil", got)
+	}
+}
+
+func TestAddNat64PrefixRejectsLocal464ForOtherResolvers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d := newDns64(ctx)
+	if got := d.get(dnsx.Local464Resolver); len(got) == 0 {
+		t.Fatalf("expected Local464Resolver to be populated synchronously by newDns64")
+	}
+
+	d.register(dnsx.UnderlayResolver)
+	if err := d.add(dnsx.UnderlayResolver, []net.IP{net.ParseIP("64:ff9b:1:fffe::192.0.0.170")}); !errors.Is(err, errEmpty) {
+		t.Fatalf("add(local464 to UnderlayResolver) err = %v, want %v", err, errEmpty)
+	}
+	if got := d.get(dnsx.UnderlayResolver); len(got) != 0 {
+		t.Fatalf("expected UnderlayResolver prefixes to remain empty, got %v", got)
+	}
+
+	if err := d.add(dnsx.UnderlayResolver, []net.IP{net.ParseIP("64:ff9b::192.0.0.170")}); err != nil {
+		t.Fatalf("add(real carrier prefix to UnderlayResolver) err = %v, want nil", err)
+	}
+	got := d.get(dnsx.UnderlayResolver)
+	if len(got) != 1 || got[0].String() != "64:ff9b::/96" {
+		t.Fatalf("UnderlayResolver prefixes = %v, want [64:ff9b::/96]", got)
+	}
+}
+
+func TestPauseOrResumeKeepsLocal464Intact(t *testing.T) {
+	prevPt := settings.PtMode.Load()
+	prevUse4, prevUse6 := dialers.Use4(), dialers.Use6()
+	t.Cleanup(func() {
+		settings.PtMode.Store(prevPt)
+		switch {
+		case prevUse4 && prevUse6:
+			dialers.IPProtos(settings.IP46)
+		case prevUse6:
+			dialers.IPProtos(settings.IP6)
+		default:
+			dialers.IPProtos(settings.IP4)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d := newDns64(ctx)
+	before := d.get(dnsx.Local464Resolver)
+	if len(before) != 1 || before[0].String() != local464PrefixStr {
+		t.Fatalf("initial Local464Resolver = %v, want [%s]", before, local464PrefixStr)
+	}
+
+	settings.PtMode.Store(settings.PtModeNone)
+	d.pauseOrResume()
+	if !d.isPaused() {
+		t.Fatalf("expected paused=true under PtModeNone")
+	}
+
+	settings.PtMode.Store(settings.PtModeForce64)
+	d.pauseOrResume()
+	if d.isPaused() {
+		t.Fatalf("expected paused=false under PtModeForce64")
+	}
+
+	after := d.get(dnsx.Local464Resolver)
+	if len(after) != 1 || after[0].String() != local464PrefixStr {
+		t.Fatalf("Local464Resolver after pause/resume = %v, want [%s]", after, local464PrefixStr)
+	}
+}

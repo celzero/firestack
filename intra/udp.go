@@ -240,6 +240,12 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	cid, uid, fid, pids := h.judge(res, domains, target.String())
 
 	if len(actualTargets) <= 0 { // unlikely
+		if targetIsLocalNat64 {
+			smm = udpSummary(cid, uid, src.Addr(), netip.Addr{})
+			err = log.EE4(cid, "udp: connect: %s [%s] %s => %s; no de-natted target (dom: %s / real: %s)",
+				cid, uid, src, target, domains, realips)
+			return nil, smm, err
+		}
 		actualTargets = []netip.AddrPort{target}
 	}
 	smm = udpSummary(cid, uid, src.Addr(), actualTargets[0].Addr())

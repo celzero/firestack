@@ -406,6 +406,14 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	cid, uid, fid, pids := h.judge(res, domains, target.String())
 
 	if len(actualTargets) <= 0 { // unlikely
+		if targetIsLocalNat64 {
+			smm = tcpSummary(cid, uid, src.Addr(), netip.Addr{})
+			err = log.EE4(cid, "tcp: proxy: %s %s => %s; no de-natted target (dom: %s / real: %s)",
+				cid, src, target, domains, realips)
+			clos(gconn)
+			h.queueSummary(smm.done(err))
+			return deny
+		}
 		actualTargets = []netip.AddrPort{target}
 	}
 

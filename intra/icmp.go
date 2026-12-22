@@ -96,12 +96,19 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	defer func() {
 		smm.PID = pidstr(px)
 		smm.RPID = ipn.ViaID(px)
-		smm.Target = dst.Addr().String()
+		if dst.IsValid() {
+			smm.Target = dst.Addr().String()
+		}
 		smm.Tx = int64(tx)
 		smm.Rx = int64(rx)
 		smm.Rtt = rtt.Milliseconds()
 		h.queueSummary(smm.done(err)) // err may be nil
 	}()
+
+	if !dst.IsValid() {
+		err = log.EE4(cid, "t.icmp: %s %s => %s; no valid target (dom: %s / real: %s)", cid, source, target, doms, realips)
+		return false
+	}
 
 	if h.status.Load() == HDLEND {
 		err = log.EE4(cid, "t.icmp: handler ended (%s => %s)", source, target)
