@@ -240,12 +240,28 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 		} // else: either no known transport or preflow failed
 
 		if !hasPre || !hasNewIPs {
-			log.E4(cid, "com: %s: onFlow: %s alg, preflow? %t, ips? %t for %s; pre: %v; block!",
-				h.proto, cid, hasPre, hasNewIPs, doms, pre)
+			act := "block!"
+			if fm != optionsBlock {
+				act = "exit!"
+			}
+			log.E4(cid, "com: %s: onFlow: %s alg, preflow? %t, ips? %t for %s; pre: %v; %s",
+				h.proto, cid, hasPre, hasNewIPs, doms, pre, act)
 			// either optionsBase (BlockModeNone) or optionsBlock
-			return fm, undidAlg, "", ""
+			return fm, undidAlg, "", doms
 		} // else: if we've got target and/or old ips, dial them
 	} else {
+		if !undidAlg {
+			var gw dnsx.Gateway
+			if h.resolver != nil {
+				gw = h.resolver.Gateway()
+			}
+			algActive := gw != nil && gw.Translating()
+			if dnsx.IsAlgIP(target.Addr(), algActive) {
+				log.W4(cid, "com: %s: onFlow: %s orphan alg ip %s (algActive? %t) for %s => %s; block!",
+					h.proto, cid, target.Addr(), algActive, src, dst)
+				return optionsBlock, true, "", ""
+			}
+		}
 		if log.Debug {
 			log.D4(cid, "com: %s: onFlow: %s noalg? %t or hasips? %t for %s => %s; preuid %s",
 				h.proto, cid, !undidAlg, hasOldIPs, src, dst, preuid)
