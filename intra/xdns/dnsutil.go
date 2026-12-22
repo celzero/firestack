@@ -1433,6 +1433,27 @@ func AQuadAUnspecified(msg *dns.Msg) bool {
 	return false
 }
 
+// AQuadALoopback reports whether msg contains any A or AAAA answer pointing to a loopback address.
+func AQuadALoopback(msg *dns.Msg) bool {
+	if msg == nil {
+		return false
+	}
+	ans := msg.Answer
+	for _, rr := range ans {
+		switch v := rr.(type) {
+		case *dns.AAAA:
+			if v.AAAA.IsLoopback() {
+				return true
+			}
+		case *dns.A:
+			if v.A.IsLoopback() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func Len(msg *dns.Msg) int {
 	if msg == nil {
 		return 0

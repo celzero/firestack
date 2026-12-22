@@ -13,6 +13,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	x "github.com/celzero/firestack/intra/backend"
+	"github.com/celzero/firestack/intra/protect/ipmap"
+	"github.com/miekg/dns"
 )
 
 func mustAddr(s string) netip.Addr {
@@ -477,12 +481,61 @@ func TestGatewayTranslating(t *testing.T) {
 		t.Fatalf("Translating() should be false after translate(false, false)")
 	}
 }
+
 type mockRdnsForAlg struct {
 	RdnsResolver
+	localdomains x.RadixTree
+}
+
+func (m *mockRdnsForAlg) LocalDomains() x.RadixTree {
+	return m.localdomains
 }
 
 func (m *mockRdnsForAlg) IsDnsAddr(ip netip.Addr) bool {
 	return false
+}
+
+func TestUpstreamSinkholeLoopbackAndLocalhost(t *testing.T) {
+	loop4 := &dns.Msg{Answer: []dns.RR{
+		&dns.A{Hdr: dns.RR_Header{Name: "ex.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: mustAddr("127.0.0.1").AsSlice()},
+	}}
+	loop6 := &dns.Msg{Answer: []dns.RR{
+		&dns.AAAA{Hdr: dns.RR_Header{Name: "ex.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: mustAddr("::1").AsSlice()},
+	}}
+	unspec4 := &dns.Msg{Answer: []dns.RR{
+		&dns.A{Hdr: dns.RR_Header{Name: "ex.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: mustAddr("0.0.0.0").AsSlice()},
+	}}
+
+	if !isUpstreamSinkholed(loop4, false) || !isUpstreamSinkholed(loop6, false) {
+		t.Fatal("expected non-local loopback A/AAAA to be treated as upstream sinkhole")
+	}
+	if isUpstreamSinkholed(loop4, true) || isUpstreamSinkholed(loop6, true) {
+		t.Fatal("expected local/undelegated loopback A/AAAA NOT to be treated as upstream sinkhole")
+	}
+	if !isUpstreamSinkholed(unspec4, true) {
+		t.Fatal("expected 0.0.0.0 to remain an upstream sinkhole even for local queries")
+	}
+
+	for qn, want := range map[string]bool{
+		"localhost":             true,
+		"localhost.":            true,
+		"LOCALHOST.":            true,
+		"sub.localhost":         true,
+		"localhost.example.com": false,
+		"ads.example.com":       false,
+	} {
+		if got := isLocalhost(qn); got != want {
+			t.Errorf("isLocalhost(%q) = %t, want %t", qn, got, want)
+		}
+	}
+
+	g := NewDNSGateway(context.Background(), nil, &mockRdnsForAlg{localdomains: ipmap.UndelegatedDomainsTrie}, nil)
+	if !g.isLocalOrUndelegated("localhost") || !g.isLocalOrUndelegated("printer.local") {
+		t.Fatal("expected localhost and .local to be local/undelegated")
+	}
+	if g.isLocalOrUndelegated("ads.example.com") {
+		t.Fatal("expected ads.example.com not to be local/undelegated")
+	}
 }
 
 func TestPtrLockedNat64Fallback(t *testing.T) {

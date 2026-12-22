@@ -428,3 +428,67 @@ func TestPauseOrResumeKeepsLocal464Intact(t *testing.T) {
 		t.Fatalf("Local464Resolver after pause/resume = %v, want [%s]", after, local464PrefixStr)
 	}
 }
+
+func TestEvalSkipsLoopbackSinkhole(t *testing.T) {
+	_, wkp, err := net.ParseCIDR("64:ff9b::/96")
+	if err != nil {
+		t.Fatalf("ParseCIDR: %v", err)
+	}
+
+	t.Run("ansin_aaaa_loopback_skips_dns64", func(t *testing.T) {
+		d := newTestDns64()
+		d.register("r1")
+		if err := d.addNat64Prefix("r1", *wkp); err != nil {
+			t.Fatalf("addNat64Prefix: %v", err)
+		}
+		d.kickstart(&mockMapper{
+			lookupFn: func(q *dns.Msg, uid string, tids ...string) (*dns.Msg, error) {
+				t.Fatalf("unexpected lookup64 for loopback AAAA answer: %+v", q.Question)
+				return nil, nil
+			},
+		})
+
+		ansin := new(dns.Msg)
+		ansin.SetQuestion("blocked.example.", dns.TypeAAAA)
+		ansin.Response = true
+		ansin.Answer = []dns.RR{
+			&dns.AAAA{
+				Hdr:  dns.RR_Header{Name: "blocked.example.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+				AAAA: net.IPv6loopback,
+			},
+		}
+
+		if got := d.eval(dnsx.NetTypeUDP, true, ansin, "r1", "0"); got != nil {
+			t.Fatalf("eval(loopback AAAA, force64=true) = %v, want nil", got)
+		}
+	})
+
+	t.Run("query64_a_loopback_skips_dns64", func(t *testing.T) {
+		d := newTestDns64()
+		d.register("r1")
+		if err := d.addNat64Prefix("r1", *wkp); err != nil {
+			t.Fatalf("addNat64Prefix: %v", err)
+		}
+		d.kickstart(&mockMapper{
+			lookupFn: func(q *dns.Msg, uid string, tids ...string) (*dns.Msg, error) {
+				resp := new(dns.Msg)
+				resp.SetReply(q)
+				resp.Answer = []dns.RR{
+					&dns.A{
+						Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+						A:   net.IPv4(127, 0, 0, 1).To4(),
+					},
+				}
+				return resp, nil
+			},
+		})
+
+		ansin := new(dns.Msg)
+		ansin.SetQuestion("blocked.example.", dns.TypeAAAA)
+		ansin.Response = true
+
+		if got := d.eval(dnsx.NetTypeUDP, false, ansin, "r1", "0"); got != nil {
+			t.Fatalf("eval(query64 loopback A) = %v, want nil", got)
+		}
+	})
+}

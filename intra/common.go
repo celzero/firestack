@@ -8,7 +8,9 @@ package intra
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"net/netip"
@@ -333,12 +335,14 @@ func (h *baseHandler) forward(local, remote net.Conn, smm *FlowSummary) {
 	isrwext := false
 	didSet := false
 	timeoutsecs := 0
-	// enable core.Pipe (sendfile/zero-copy) optimizations on TCP if
-	// read & write deadlines are not set (as in rwext is effectively
-	// a no-op) by unwrapping the underlying remote conn from rwext.
+	// Enable core.Pipe (sendfile/zero-copy) optimizations on TCP only
+	// when no read/write deadline is configured (timeoutsecs <= 0).
+	// Do not unwrap merely because didSet is true: SetTimeout only sets
+	// TCP_USER_TIMEOUT for unacknowledged writes, not idle reads, so
+	// unwrapping when timeoutsecs > 0 would drop extendr()/extendw().
 	if r, ok := remote.(rwext); ok {
 		isrwext = true
-		if timeoutsecs, didSet = r.SetTimeout(); didSet || timeoutsecs <= 0 {
+		if timeoutsecs, didSet = r.SetTimeout(); timeoutsecs <= 0 {
 			remote = r.Unwrap() // c may be *net.TCPConn or *demuxconn or *dialers.retrier|splitter
 		}
 	}
@@ -585,7 +589,52 @@ func (h *baseHandler) Reset() {
 }
 
 // upload copies data from remote to local, and returns the number of bytes copied and error, if any.
-// TODO: Propagate TCP RST using local.Abort(), on appropriate errors.
+// aborter is implemented by conns (such as *netstack.GTCPConn) that can
+// forcibly terminate with a TCP RST instead of a graceful FIN.
+type aborter interface {
+	Abort()
+}
+
+// isAbnormalConnErr reports whether err represents an unexpected/abnormal
+// connection failure (excluding nil, io.EOF, net.ErrClosed, and context.Canceled).
+// Joined or wrapped errors are inspected recursively so that a JoinErr containing
+// both an expected error (e.g. io.EOF) and an unexpected failure returns true.
+func isAbnormalConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range u.Unwrap() {
+			if isAbnormalConnErr(e) {
+				return true
+			}
+		}
+		return false
+	}
+	if u, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := u.Unwrap(); inner != nil {
+			return isAbnormalConnErr(inner)
+		}
+	}
+	return !errors.Is(err, io.EOF) &&
+		!errors.Is(err, net.ErrClosed) &&
+		!errors.Is(err, context.Canceled)
+}
+
+// resetOrClose aborts c with a TCP RST when err is an abnormal failure and c
+// implements aborter; otherwise it closes op gracefully via core.CloseOp.
+func resetOrClose(c io.Closer, op core.CloserOp, err error) {
+	if isAbnormalConnErr(err) {
+		if a, ok := c.(aborter); ok && a != nil && core.IsNotNil(a) {
+			log.D("com: resetOrClose: aborting (RST) %T on err: %v", c, err)
+			a.Abort()
+			return
+		}
+	}
+	core.CloseOp(c, op)
+}
+
+// upload copies data from local to remote, and returns the number of bytes copied and error, if any.
 func upload(id string, local, remote net.Conn, ioch chan<- ioinfo) {
 	defer core.Recover(core.Exit11, "c.upload."+id)
 	defer core.CloseOp(local, core.CopR)
@@ -601,9 +650,9 @@ func upload(id string, local, remote net.Conn, ioch chan<- ioinfo) {
 	ioch <- ioinfo{n, err}
 }
 
-// download copies data from local to remote, and returns the number of bytes copied and error, if any.
+// download copies data from remote to local, and returns the number of bytes copied and error, if any.
 func download(id string, local, remote net.Conn) (n int64, err error) {
-	defer core.CloseOp(local, core.CopW)
+	defer func() { resetOrClose(local, core.CopW, err) }()
 	defer core.CloseOp(remote, core.CopR)
 
 	n, err = core.Pipe(local, remote)

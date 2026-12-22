@@ -55,6 +55,9 @@ const (
 
 	// if true, only protects the socket from routing loops & binds to active network.
 	onlyProtectWildcardAddrs = false
+
+	// Clamp TCP MSS on outbound sockets to prevent path MTU blackholes.
+	clampedMSS = 1400
 )
 
 var MyUid = strconv.Itoa(os.Getuid())
@@ -86,6 +89,7 @@ func ifbind(who string, ctl Controller) func(string, string, syscall.RawConn) er
 		log.VV("control: netbinder: %s: %s(%s); err? %v", who, network, addr, err)
 		return c.Control(func(fd uintptr) {
 			sock := int(fd)
+			clampMSS(who, network, sock)
 			if onlyProtectWildcardAddrs && !maybeGlobalUnicast(addr, true) {
 				ctl.Protect(who, sock)
 				return

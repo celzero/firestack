@@ -197,7 +197,7 @@ func (h *auto) dial(network, laddr, raddr string) (protect.Conn, error) {
 					// ip pinned to this proxy
 					return h.dialAlways(exit, network, laddr, raddr)
 				}
-				return h.dialIfReachable(exit, network, laddr, raddr)
+				return h.dialIfReachable(ctx, exit, network, laddr, raddr)
 			}, func(ctx context.Context) (protect.Conn, error) {
 				const myidx = 1
 				if exit64 == nil {
@@ -217,11 +217,11 @@ func (h *auto) dial(network, laddr, raddr string) (protect.Conn, error) {
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
-				case <-time.After(shortdelay * myidx): // 300ms
+				case <-time.After(shortdelay * myidx): // 100ms
 				}
-				return h.dialIfHealthy(exit64, network, laddr, raddr)
+				return h.dialIfHealthy(ctx, exit64, network, laddr, raddr)
 			}, func(ctx context.Context) (protect.Conn, error) {
-				const myidx = 3
+				const myidx = 2
 				if win == nil {
 					return nil, winerr
 				}
@@ -238,10 +238,10 @@ func (h *auto) dial(network, laddr, raddr string) (protect.Conn, error) {
 					select {
 					case <-ctx.Done():
 						return nil, ctx.Err()
-					case <-time.After(shortdelay * myidx): // 500ms
+					case <-time.After(shortdelay * myidx): // 200ms
 					}
 				}
-				return h.dialIfHealthy(win, network, laddr, raddr)
+				return h.dialIfHealthy(ctx, win, network, laddr, raddr)
 			},
 		)
 
@@ -294,9 +294,9 @@ func (h *auto) Announce(network, local string) (protect.PacketConn, error) {
 					return nil, errNotPinned
 				}
 				// ip pinned to this proxy
-				return h.announceIfHealthy(exit, network, local)
+				return h.announceIfHealthy(ctx, exit, network, local)
 			}
-			return h.announceIfHealthy(exit, network, local)
+			return h.announceIfHealthy(ctx, exit, network, local)
 		}, func(ctx context.Context) (protect.PacketConn, error) {
 			const myidx = 1
 			if win == nil {
@@ -307,7 +307,7 @@ func (h *auto) Announce(network, local string) (protect.PacketConn, error) {
 					return nil, errNotPinned
 				}
 				// ip pinned to this proxy
-				return h.announceIfHealthy(win, network, local)
+				return h.announceIfHealthy(ctx, win, network, local)
 			}
 			// delay if not dialing remote exclusively
 			if !remoteOnly {
@@ -317,7 +317,7 @@ func (h *auto) Announce(network, local string) (protect.PacketConn, error) {
 				case <-time.After(shortdelay * myidx): // 100ms
 				}
 			}
-			return h.announceIfHealthy(win, network, local)
+			return h.announceIfHealthy(ctx, win, network, local)
 		},
 	)
 	defer localDialStatus(&h.status, err)
@@ -356,9 +356,9 @@ func (h *auto) Accept(network, local string) (protect.Listener, error) {
 				if previdx != myidx {
 					return nil, errNotPinned
 				}
-				return h.acceptIfHealthy(exit, network, local)
+				return h.acceptIfHealthy(ctx, exit, network, local)
 			}
-			return h.acceptIfHealthy(exit, network, local)
+			return h.acceptIfHealthy(ctx, exit, network, local)
 		}, func(ctx context.Context) (protect.Listener, error) {
 			const myidx = 1
 			if win == nil {
@@ -368,7 +368,7 @@ func (h *auto) Accept(network, local string) (protect.Listener, error) {
 				if previdx != myidx {
 					return nil, errNotPinned
 				}
-				return h.acceptIfHealthy(win, network, local)
+				return h.acceptIfHealthy(ctx, win, network, local)
 			}
 			// delay if not dialing remote exclusively
 			if !remoteOnly {
@@ -378,7 +378,7 @@ func (h *auto) Accept(network, local string) (protect.Listener, error) {
 				case <-time.After(shortdelay * myidx): // 100ms
 				}
 			}
-			return h.acceptIfHealthy(win, network, local)
+			return h.acceptIfHealthy(ctx, win, network, local)
 		},
 	)
 	defer localDialStatus(&h.status, err)
@@ -410,9 +410,9 @@ func (h *auto) Probe(network, local string) (protect.PacketConn, error) {
 				if previdx != myidx {
 					return nil, errNotPinned
 				}
-				return h.probeIfHealthy(exit, network, local)
+				return h.probeIfHealthy(ctx, exit, network, local)
 			}
-			return h.probeIfHealthy(exit, network, local)
+			return h.probeIfHealthy(ctx, exit, network, local)
 		}, func(ctx context.Context) (protect.PacketConn, error) {
 			const myidx = 1
 			if win == nil {
@@ -422,14 +422,14 @@ func (h *auto) Probe(network, local string) (protect.PacketConn, error) {
 				if previdx != myidx {
 					return nil, errNotPinned
 				}
-				return h.probeIfHealthy(win, network, local)
+				return h.probeIfHealthy(ctx, win, network, local)
 			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(shortdelay * myidx): // 100ms
 			}
-			return h.probeIfHealthy(win, network, local)
+			return h.probeIfHealthy(ctx, win, network, local)
 		},
 	)
 	defer localDialStatus(&h.status, err)
@@ -531,7 +531,7 @@ func (h *auto) Stop() error {
 }
 
 // dialIfReachable currently aliases dialIfHealthy.
-func (h *auto) dialIfReachable(p Proxy, network, local, remote string) (net.Conn, error) {
+func (h *auto) dialIfReachable(ctx context.Context, p Proxy, network, local, remote string) (net.Conn, error) {
 	// remote is oftimes a hostname; in which case hasroute would error out (as it
 	// works with ip addresses only). The alternative is to get the ipmap from dialers pkg
 	// but that would be redundant to what the individual proxy implementations already do.
@@ -546,7 +546,7 @@ func (h *auto) dialIfReachable(p Proxy, network, local, remote string) (net.Conn
 	// } else if !reachable {
 	//	return nil, fmt.Errorf("auto; %s: %v: %s", p.ID(), errNoRouteToHost, remote)
 	// }
-	return h.dialIfHealthy(p, network, local, remote)
+	return h.dialIfHealthy(ctx, p, network, local, remote)
 }
 
 func (*auto) dialAlways(p Proxy, network, local, remote string) (net.Conn, error) {
@@ -560,10 +560,32 @@ func (*auto) dialAlways(p Proxy, network, local, remote string) (net.Conn, error
 	return p.Dialer().Dial(network, remote)
 }
 
-func (a *auto) dialIfHealthy(p Proxy, network, local, remote string) (net.Conn, error) {
+// sleepWithContext blocks for d unless ctx is canceled first, in which case it
+// returns ctx.Err() immediately and stops the underlying timer.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		time.Sleep(d)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (a *auto) dialIfHealthy(ctx context.Context, p Proxy, network, local, remote string) (net.Conn, error) {
 	if err := healthy(p); err != nil {
 		log.E("auto dial; %s %s not ok; %v: %s", p.ID(), network, err, remote)
-		time.Sleep(delayForUnhealthyProxies)
+		if serr := sleepWithContext(ctx, delayForUnhealthyProxies); serr != nil {
+			return nil, serr
+		}
 	}
 	if len(local) > 0 {
 		return p.Dialer().DialBind(network, local, remote)
@@ -571,26 +593,32 @@ func (a *auto) dialIfHealthy(p Proxy, network, local, remote string) (net.Conn, 
 	return p.Dialer().Dial(network, remote)
 }
 
-func (*auto) announceIfHealthy(p Proxy, network, local string) (net.PacketConn, error) {
+func (*auto) announceIfHealthy(ctx context.Context, p Proxy, network, local string) (net.PacketConn, error) {
 	if err := healthy(p); err != nil {
 		log.E("auto announce; %s %s not ok; %v: %s", p.ID(), network, err, local)
-		time.Sleep(delayForUnhealthyProxies)
+		if serr := sleepWithContext(ctx, delayForUnhealthyProxies); serr != nil {
+			return nil, serr
+		}
 	}
 	return p.Dialer().Announce(network, local)
 }
 
-func (*auto) acceptIfHealthy(p Proxy, network, local string) (net.Listener, error) {
+func (*auto) acceptIfHealthy(ctx context.Context, p Proxy, network, local string) (net.Listener, error) {
 	if err := healthy(p); err != nil {
 		log.E("auto accept; %s %s not ok; %v: %s", p.ID(), network, err, local)
-		time.Sleep(delayForUnhealthyProxies)
+		if serr := sleepWithContext(ctx, delayForUnhealthyProxies); serr != nil {
+			return nil, serr
+		}
 	}
 	return p.Dialer().Accept(network, local)
 }
 
-func (*auto) probeIfHealthy(p Proxy, network, local string) (net.PacketConn, error) {
+func (*auto) probeIfHealthy(ctx context.Context, p Proxy, network, local string) (net.PacketConn, error) {
 	if err := healthy(p); err != nil {
 		log.E("auto probe; %s %s not ok; %v: %s", p.ID(), network, err, local)
-		time.Sleep(delayForUnhealthyProxies)
+		if serr := sleepWithContext(ctx, delayForUnhealthyProxies); serr != nil {
+			return nil, serr
+		}
 	}
 	return p.Dialer().Probe(network, local)
 }

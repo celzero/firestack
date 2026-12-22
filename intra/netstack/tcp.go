@@ -61,6 +61,7 @@ type GTCPConn struct {
 	o     string // owner
 	stack *stack.Stack
 	c     atomic.Pointer[gonet.TCPConn] // conn exposes TCP semantics atop endpoint
+	ep    atomic.Pointer[tcpip.Endpoint]
 	src   netip.AddrPort                // local addr (remote addr in netstack)
 	dst   netip.AddrPort                // remote addr (local addr in netstack)
 	req   *tcp.ForwarderRequest         // egress request as a TCP state machine
@@ -264,6 +265,7 @@ func (g *GTCPConn) synack(complete bool) (rst bool, err error) {
 		} else {
 			keepalive(ep)
 			conn := gonet.NewTCPConn(wq, ep)
+			g.ep.Store(&ep)
 			g.c.Store(conn)
 		}
 	} else { // ingressing (process a conn into tun)
@@ -381,10 +383,18 @@ func (g *GTCPConn) SetWriteDeadline(t time.Time) error {
 // Abort aborts the connection by sending a RST segment.
 func (g *GTCPConn) Abort() {
 	g.complete(true) // complete if needed
+	if ep := g.ep.Load(); ep != nil && *ep != nil {
+		go (*ep).Abort()
+		return
+	}
 	go core.Close(g.conn())
 }
 
 func (g *GTCPConn) Close() error {
+	if c := g.conn(); c != nil {
+		go core.Close(c)
+		return nil
+	}
 	g.Abort()
 	return nil // g.conn.Close always returns nil; see gonet.TCPConn.Close
 }

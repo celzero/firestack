@@ -1001,7 +1001,9 @@ func (px *proxifier) proxyFor(id string) (Proxy, error) {
 		// Ingress (dummy): no fast path, fall through to general lookup
 	}
 
-	timeout := time.Duration(minWaitPeriodSec/2) * time.Second
+	// Restore 5s deadlock-recovery guard (getproxytimeout); 1s was too short
+	// for non-wellknown proxies during concurrent AddProxy/RemoveProxy locks.
+	timeout := getproxytimeout
 	// go.dev/play/p/xCug1W3OcMH
 	p, completed := core.Grx("pxr.ProxyFor: "+id, func(_ context.Context) (Proxy, error) {
 		px.RLock()

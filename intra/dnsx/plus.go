@@ -427,7 +427,7 @@ func (t *plus) forward(network string, q *dns.Msg, outSmm *x.DNSSummary, all ...
 
 		failed := xdns.IsServFailOrInvalid(ans)
 		noans := !failed && !xdns.HasAnyAnswer(ans)
-		ipblock := xdns.HasAQuadAQuestion(q) && xdns.AQuadAUnspecified(ans)
+		ipblock := xdns.HasAQuadAQuestion(q) && isUpstreamSinkholed(ans, t.isLocalOrUndelegated(qname))
 		// HTTPS/SVCB blocks have 0 answer records when blocked
 		svcbblock := (xdns.HasHTTPQuestion(q) || xdns.HasSVCBQuestion(q)) && noans
 
@@ -473,6 +473,16 @@ func (t *plus) forward(network string, q *dns.Msg, outSmm *x.DNSSummary, all ...
 
 	log.W4(fid, "plus: [exp: %d / tried: %d]: all transports failed: %v", len(all), len(visited), errs)
 	return // finalans probably nil
+}
+
+func (t *plus) isLocalOrUndelegated(qname string) bool {
+	if isLocalhost(qname) {
+		return true
+	}
+	if rdns, ok := t.r.(RdnsResolver); ok && !core.IsNil(rdns) {
+		return isUndelegatedDomain(rdns.LocalDomains(), qname)
+	}
+	return false
 }
 
 func (t *plus) P50() int64 {

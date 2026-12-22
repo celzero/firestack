@@ -445,6 +445,21 @@ func h2(who string, d protect.DialFn, c *tls.Config) *http.Transport {
 	return t
 }
 
+func closeIdleClients(clients ...*http.Client) {
+	for _, c := range clients {
+		if c != nil {
+			c.CloseIdleConnections()
+		}
+	}
+}
+
+func (t *transport) effectiveProxyID(pid string) string {
+	if len(t.relay) > 0 {
+		return t.relay
+	}
+	return pid
+}
+
 // always called from a go-routine
 func (t *transport) purgeProxyClients() {
 	lastpurge := t.lastpurge.Load()
@@ -466,39 +481,63 @@ func (t *transport) purgeProxyClients() {
 	// that's okay as httpClientsFor will eventually create new
 	// /clients for proxies that are wrongfully racy-purged.
 	rmclient := func(id string, pt *proxytransport) (deleted bool) {
-		if len(id) <= 0 {
-			return
+		if len(id) <= 0 || pt == nil {
+			return false
 		}
 
+		var oldC, oldC3 *http.Client
 		t.pxcmu.Lock()
-		defer t.pxcmu.Unlock()
 		p := pt.p
 		cur := t.pxclients[id]
-		if p == nil {
+		if cur == nil {
+			if _, ok := t.pxclients[id]; ok {
+				delete(t.pxclients, id)
+				deleted = true
+			}
+		} else if p == nil || core.IsNil(p) {
+			if cur == pt || cur.p == nil || core.IsNil(cur.p) {
+				oldC, oldC3 = cur.c, cur.c3
+				delete(t.pxclients, id)
+				deleted = true
+			}
+		} else if cur.p != nil && !core.IsNil(cur.p) && cur.p.Handle() == p.Handle() {
+			oldC, oldC3 = cur.c, cur.c3
 			delete(t.pxclients, id)
-			return true
-		} else if cur != nil && cur.p != nil && cur.p.Handle() == p.Handle() {
-			delete(t.pxclients, id)
-			return true
+			deleted = true
 		}
-		return false
+		t.pxcmu.Unlock()
+
+		closeIdleClients(oldC, oldC3)
+		return deleted
 	}
 	all := func() map[string]*proxytransport {
 		t.pxcmu.RLock()
 		defer t.pxcmu.RUnlock()
 		return maps.Clone(t.pxclients)
 	}
+	proxyOf := func(pxtr *proxytransport) ipn.Proxy {
+		t.pxcmu.RLock()
+		defer t.pxcmu.RUnlock()
+		return pxtr.p
+	}
 	for id, pxtr := range all() {
 		if pxtr == nil {
+			t.pxcmu.Lock()
+			if cur, ok := t.pxclients[id]; ok && cur == nil {
+				delete(t.pxclients, id)
+			}
+			t.pxcmu.Unlock()
 			continue
-		} else if pxtr.p == nil {
+		} else if p := proxyOf(pxtr); p == nil || core.IsNil(p) {
 			rmclient(id, pxtr)
+		} else if core.IsNil(t.proxies) {
+			continue
 		} else if orig, err := t.proxies.ProxyFor(id); errors.Is(err, ipn.ErrProxyNotFound) {
 			rmclient(id, pxtr)
 			log.W("doh: purge proxy clients: %s %v", id, err)
 			continue
 		} else {
-			diff := pxtr.p != orig
+			diff := proxyOf(pxtr) != orig
 			note := log.V
 			if diff {
 				note = log.I
@@ -545,26 +584,58 @@ func (t *transport) getOrCreateEchConfigIfNeeded() *tls.Config {
 		t.echconfig.Store(echcfg)
 	}
 
-	ok := echcfg == nil
+	ok := echcfg != nil
 	logeif(!ok)("doh: %s fetch ech... ok? %t", t.ID(), ok)
 	return echcfg
 }
 
 func (t *transport) httpClientsFor(pid string) (c3, c *http.Client, p ipn.Proxy, err error) {
+	key := t.effectiveProxyID(pid)
+
 	t.pxcmu.RLock()
-	pxtr, ok := t.pxclients[pid]
-	if ok {
+	pxtr, ok := t.pxclients[key]
+	if ok && pxtr != nil {
 		c = pxtr.c
 		c3 = pxtr.c3
 		p = pxtr.p
 	}
 	t.pxcmu.RUnlock()
 
-	if p == nil || core.IsNil(p) {
-		p, err = t.prepare(pid)
+	if p != nil && !core.IsNil(p) {
+		stale := p.Status() == ipn.END
+		if !stale {
+			cur, perr := t.proxies.ProxyFor(key)
+			// Retain the cached client on transient ProxyFor errors (e.g. errGetProxyTimeout);
+			// evict only when the proxy is gone or replaced.
+			stale = errors.Is(perr, ipn.ErrProxyNotFound) || (perr == nil && (cur == nil || core.IsNil(cur) || cur != p))
+		}
+		if stale {
+			var oldC *http.Client
+			var oldC3 *http.Client
+			t.pxcmu.Lock()
+			if curtr := t.pxclients[key]; curtr == pxtr {
+				oldC, oldC3 = curtr.c, curtr.c3
+				delete(t.pxclients, key)
+			}
+			t.pxcmu.Unlock()
+			closeIdleClients(oldC, oldC3)
+			c, c3, p = nil, nil, nil
+		}
 	}
-	if err != nil || p == nil || core.IsNil(p) {
-		return nil, nil, nil, core.OneErr(err, dnsx.ErrNoProxyProvider)
+
+	if p == nil || core.IsNil(p) {
+		p, err = t.prepare(key)
+		if err != nil || p == nil || core.IsNil(p) {
+			return nil, nil, nil, core.OneErr(err, dnsx.ErrNoProxyProvider)
+		}
+		if resolved := p.ID(); resolved != key {
+			t.pxcmu.RLock()
+			if rpt := t.pxclients[resolved]; rpt != nil && rpt.c != nil && rpt.p == p {
+				c = rpt.c
+				c3 = rpt.c3
+			}
+			t.pxcmu.RUnlock()
+		}
 	}
 
 	// check if retained proxies are stale & must to be purged
@@ -598,25 +669,36 @@ func (t *transport) httpClientsFor(pid string) (c3, c *http.Client, p ipn.Proxy,
 
 // updateHttpClientsFor only updates non-nil http clients dialing via Proxy p.
 func (t *transport) updateHttpClientsFor(p ipn.Proxy, c, c3 *http.Client) {
+	if p == nil || core.IsNil(p) {
+		log.E("doh: %s cannot set/update, proxy nil", t.ID())
+		return
+	}
 	if c == nil && c3 == nil {
 		log.E("doh: %s cannot set/update, all clients nil", t.ID())
 		return
 	}
 
 	pid := p.ID()
+	var oldC, oldC3 *http.Client
 
 	t.pxcmu.Lock()
-	defer t.pxcmu.Unlock()
-
 	if pt := t.pxclients[pid]; pt != nil {
+		pt.p = p
 		if c != nil {
+			if pt.c != nil && pt.c != c {
+				oldC = pt.c
+			}
 			pt.c = c
 		}
 		if c3 != nil {
+			if pt.c3 != nil && pt.c3 != c3 {
+				oldC3 = pt.c3
+			}
 			pt.c3 = c3
 		}
 	} else {
 		if c == nil {
+			t.pxcmu.Unlock()
 			log.E("doh: %s cannot set http client to nil", t.ID())
 			return
 		}
@@ -626,6 +708,9 @@ func (t *transport) updateHttpClientsFor(p ipn.Proxy, c, c3 *http.Client) {
 			c3: c3, // may be nil
 		}
 	}
+	t.pxcmu.Unlock()
+
+	closeIdleClients(oldC, oldC3)
 }
 
 // Given a raw DNS query (including the query ID), this function sends the
@@ -711,13 +796,14 @@ func (t *transport) multifetch(req *http.Request, pid string) (res *http.Respons
 		if c == nil { // c may be nil (ex: if no ech)
 			continue
 		}
+		echclient := c == c3
 		cont = true
 		sent = false
 		for i := uint8(0); cont && i < maxEOFTries; i++ {
 			cont = false
 			sent = true
 			if res, err = c.Do(req); err == nil {
-				return res, rpid, c == c3, nil // res is never nil here
+				return res, rpid, echclient, nil // res is never nil here
 			}
 			if eerr := new(tls.ECHRejectionError); errors.As(err, &eerr) {
 				cont = true
@@ -731,9 +817,19 @@ func (t *transport) multifetch(req *http.Request, pid string) (res *http.Respons
 						i, eerr, len(ech) > 0)
 				}
 				if len(ech) > 0 && useech {
-					echcfg.EncryptedClientHelloConfigList = ech
-					c.Transport = h2(px.ID(), px.Dialer().Dial, echcfg)
-					t.echconfig.Store(echcfg) // update ech config
+					nextcfg := echcfg.Clone()
+					nextcfg.EncryptedClientHelloConfigList = bytes.Clone(ech)
+					nextc := *c
+					if core.IsNil(px) {
+						break
+					}
+					pxd := px.Dialer()
+					if core.IsNil(pxd) {
+						break
+					}
+					nextc.Transport = h2(px.ID(), pxd.Dial, nextcfg)
+					c = &nextc
+					t.echconfig.Store(nextcfg) // update ech config
 					t.echlastattempt.Store(time.Now().UnixMilli())
 					t.updateHttpClientsFor(px, nil, c) // update c3
 				}
@@ -744,7 +840,7 @@ func (t *transport) multifetch(req *http.Request, pid string) (res *http.Respons
 				eof := uerr.Err == io.EOF
 				if eof && res != nil {
 					log.D("doh: fetch #%d: EOF; but res exists! %t", i)
-					return res, rpid, c == c3, nil
+					return res, rpid, echclient, nil
 				} // continue if EOF
 				cont = eof || uerr.Err == io.ErrUnexpectedEOF
 			} // terminate if not EOF
@@ -758,14 +854,11 @@ func (t *transport) multifetch(req *http.Request, pid string) (res *http.Respons
 }
 
 func (t *transport) prepare(pid string) (px ipn.Proxy, err error) {
-	userelay := len(t.relay) > 0
+	pid = t.effectiveProxyID(pid)
 	hasproxy := t.proxies != nil
 	useproxy := len(pid) != 0 // if pid == dnsx.NetNoProxy, then px is ipn.Block
 
-	if userelay || useproxy {
-		if userelay { // relay takes precedence
-			pid = t.relay
-		}
+	if useproxy {
 		if hasproxy {
 			px, err = t.proxies.ProxyFor(pid)
 		} else {
@@ -1124,6 +1217,17 @@ func (t *transport) Status() int32 {
 func (t *transport) Stop() error {
 	t.status.Store(dnsx.DEnd)
 	t.done()
+
+	t.pxcmu.Lock()
+	old := t.pxclients
+	t.pxclients = make(map[string]*proxytransport)
+	t.pxcmu.Unlock()
+
+	for _, pt := range old {
+		if pt != nil {
+			closeIdleClients(pt.c, pt.c3)
+		}
+	}
 	return nil
 }
 
