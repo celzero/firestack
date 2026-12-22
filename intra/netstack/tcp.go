@@ -55,6 +55,12 @@ type GTCPConnHandler interface {
 	GSpecConnHandler[*GTCPConn]
 }
 
+// GPreDropper is optionally implemented by a GTCPConnHandler that can drop
+// a forwarder request before eager endpoint setup (when HappyEyeballs=false).
+type GPreDropper interface {
+	ShouldDrop(src, dst netip.AddrPort) bool
+}
+
 var _ core.TCPConn = (*GTCPConn)(nil)
 
 type GTCPConn struct {
@@ -134,6 +140,14 @@ func tcpForwarder(who string, s *stack.Stack, h GTCPConnHandler) *tcp.Forwarder 
 		// demuxer.handlePacket -> find matching endpoint -> queue-packet -> send/recv conn (ep)
 		// ref: github.com/google/gvisor/blob/be6ffa7/pkg/tcpip/stack/transport_demuxer.go#L180
 		gtcp := makeGTCPConn(who, s, req, src, dst)
+
+		// Fast-drop cached flood-gate denies before arming the watchdog or
+		// running eager endpoint setup (when HappyEyeballs=false), so Drop()
+		// completes without SYN-ACK, RST, or an async teardown goroutine.
+		if pd, ok := h.(GPreDropper); ok && pd.ShouldDrop(src, dst) {
+			gtcp.Drop()
+			return
+		}
 
 		// arm an abort watchdog: gvisor frees the forwarder's in-flight slot
 		// only when ForwarderRequest.Complete is called; if the handler
@@ -378,6 +392,17 @@ func (g *GTCPConn) SetWriteDeadline(t time.Time) error {
 func (g *GTCPConn) Abort() {
 	g.complete(true) // complete if needed
 	go core.Close(g.conn())
+}
+
+// Drop silently discards an unestablished forwarder request without sending a
+// RST segment, stopping the watchdog timer and freeing its in-flight slot.
+// If the connection is already established, it falls back to Abort.
+func (g *GTCPConn) Drop() {
+	if !g.ok() {
+		g.complete(false)
+		return
+	}
+	g.Abort()
 }
 
 func (g *GTCPConn) Close() error {

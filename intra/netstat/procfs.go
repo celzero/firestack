@@ -370,16 +370,19 @@ func getProcNetEntryFromPool(p *ProcNetEntry) *ProcNetEntry {
 
 // findProcNetEntryForProtocol parses /proc/net/* and return the line matching the argument five-tuple
 // (protocol, source, sport, destination, dport) as NewProcNetEntry.
-func findProcNetEntryForProtocol(protocol string, src, dst netip.AddrPort) *ProcNetEntry {
+// When fresh is true, the cache lookup is bypassed so callers get live /proc/net ownership.
+func findProcNetEntryForProtocol(protocol string, src, dst netip.AddrPort, fresh bool) *ProcNetEntry {
 
 	n := NewProcNetEntry(protocol, src.Addr().Unmap(), int(src.Port()), dst.Addr().Unmap(), int(dst.Port()), 0, 0)
 	e := &n // groups.google.com/g/golang-nuts/c/reaIlFdibWU?pli=1
 
-	if f := getProcNetEntryFromPool(e); e.Same(f) {
-		if !invalidProcNetEntry(f) {
-			return f
+	if !fresh {
+		if f := getProcNetEntryFromPool(e); e.Same(f) {
+			if !invalidProcNetEntry(f) {
+				return f
+			}
+			deleteProcNetEntryFromPool(f)
 		}
-		deleteProcNetEntryFromPool(f)
 	}
 
 	entries, err := ParseProcNet(protocol)
@@ -390,9 +393,11 @@ func findProcNetEntryForProtocol(protocol string, src, dst netip.AddrPort) *Proc
 
 	for _, ent := range entries {
 		ep := &ent // stackoverflow.com/a/68247837
-		cached := getProcNetEntryFromPool(ep)
-		if invalidProcNetEntry(cached) {
-			addProcNetEntryToPool(ep)
+		if !fresh {
+			cached := getProcNetEntryFromPool(ep)
+			if invalidProcNetEntry(cached) {
+				addProcNetEntryToPool(ep)
+			}
 		}
 		// return on first match since e.Same is pretty lax and deliberately
 		// not exact at matching the various procnet entries
@@ -406,14 +411,24 @@ func findProcNetEntryForProtocol(protocol string, src, dst netip.AddrPort) *Proc
 
 // FindProcNetEntry searches for netstat entries in v4 and v6 tables.
 func FindProcNetEntry(protocol string, src, dst netip.AddrPort) *ProcNetEntry {
-	if entry := findProcNetEntryForProtocol(protocol, src, dst); entry != nil {
+	return findProcNetEntry(protocol, src, dst, false)
+}
+
+// FindProcNetEntryFresh searches for netstat entries in v4 and v6 tables,
+// bypassing the cached pool so ownership checks never observe stale UIDs.
+func FindProcNetEntryFresh(protocol string, src, dst netip.AddrPort) *ProcNetEntry {
+	return findProcNetEntry(protocol, src, dst, true)
+}
+
+func findProcNetEntry(protocol string, src, dst netip.AddrPort, fresh bool) *ProcNetEntry {
+	if entry := findProcNetEntryForProtocol(protocol, src, dst, fresh); entry != nil {
 		return entry
 	}
 
 	ipv6Suffix := "6"
 	if !strings.HasSuffix(protocol, ipv6Suffix) {
 		otherProtocol := protocol + ipv6Suffix
-		return findProcNetEntryForProtocol(otherProtocol, src, dst)
+		return findProcNetEntryForProtocol(otherProtocol, src, dst, fresh)
 	}
 
 	return nil

@@ -43,9 +43,117 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
+const (
+	preDropCacheTTL = 5 * time.Second
+	preDropCacheMax = 256
+)
+
+type preDropKey struct {
+	src, dst netip.AddrPort
+}
+
+type preDropEntry struct {
+	pre     preflowCache
+	expires int64
+}
+
+// preDropCache holds consume-once ingress attribution results between
+// ShouldDrop and Proxy so TCP fallthrough never repeats Preflow or a fresh
+// /proc/net lookup.
+type preDropCache struct {
+	sync.Mutex
+	m map[preDropKey]preDropEntry
+}
+
+func newPreDropCache() *preDropCache {
+	return &preDropCache{m: make(map[preDropKey]preDropEntry)}
+}
+
+func (c *preDropCache) put(src, dst netip.AddrPort, pre preflowCache) {
+	if c == nil || (!pre.done && !pre.ingressChecked) {
+		return
+	}
+	now := time.Now().UnixNano()
+	c.Lock()
+	defer c.Unlock()
+	if c.m == nil {
+		c.m = make(map[preDropKey]preDropEntry)
+	}
+	if len(c.m) >= preDropCacheMax {
+		for k, v := range c.m {
+			if now >= v.expires {
+				delete(c.m, k)
+			}
+		}
+		if len(c.m) >= preDropCacheMax {
+			for k := range c.m {
+				delete(c.m, k)
+				break
+			}
+		}
+	}
+	c.m[preDropKey{src: src, dst: dst}] = preDropEntry{
+		pre:     pre,
+		expires: now + int64(preDropCacheTTL),
+	}
+}
+
+func (c *preDropCache) pop(src, dst netip.AddrPort) (preflowCache, bool) {
+	if c == nil {
+		return preflowCache{}, false
+	}
+	k := preDropKey{src: src, dst: dst}
+	c.Lock()
+	defer c.Unlock()
+	e, ok := c.m[k]
+	if !ok {
+		return preflowCache{}, false
+	}
+	delete(c.m, k)
+	if time.Now().UnixNano() >= e.expires {
+		return preflowCache{}, false
+	}
+	return e.pre, true
+}
+
+func (c *preDropCache) delete(src, dst netip.AddrPort) {
+	if c == nil {
+		return
+	}
+	k := preDropKey{src: src, dst: dst}
+	c.Lock()
+	defer c.Unlock()
+	delete(c.m, k)
+}
+
+func (c *preDropCache) clear() {
+	if c == nil {
+		return
+	}
+	c.Lock()
+	clear(c.m)
+	c.Unlock()
+}
+
 type tcpHandler struct {
 	*baseHandler
-	nat *tcpNat
+	nat     *tcpNat
+	preDrop *preDropCache
+}
+
+var _ netstack.GPreDropper = (*tcpHandler)(nil)
+
+// ShouldDrop implements netstack.GPreDropper so cached flood-gate denies are
+// dropped before eager endpoint setup when HappyEyeballs is false.
+// Non-drop attribution results are stashed for consume-once reuse by Proxy.
+func (h *tcpHandler) ShouldDrop(src, target netip.AddrPort) bool {
+	drop, cached := h.shouldDropIngressWithPreflow(src, target)
+	if !drop && (cached.done || cached.ingressChecked) {
+		h.preDrop.put(src, target, cached)
+	} else {
+		h.preDrop.delete(src, target)
+	}
+	return drop
 }
 
 // TODO: replace with ExpMap
@@ -100,6 +208,23 @@ var (
 
 var _ netstack.GTCPConnHandler = (*tcpHandler)(nil)
 
+type dropper interface {
+	Drop()
+}
+
+// silentDrop discards an unestablished connection without sending a RST when
+// supported by the underlying connection, falling back to clos otherwise.
+func silentDrop(c core.MinConn) {
+	if core.IsNil(c) {
+		return
+	}
+	if d, ok := c.(dropper); ok {
+		d.Drop()
+		return
+	}
+	clos(c)
+}
+
 // NewTCPHandler returns a TCP forwarder with Intra-style behavior.
 // Connections to `fakedns` are redirected to DOH.
 // All other traffic is forwarded using `dialer`.
@@ -113,6 +238,7 @@ func NewTCPHandler(pctx context.Context, resolver dnsx.Resolver, prox ipn.ProxyP
 	h := &tcpHandler{
 		baseHandler: newBaseHandler(pctx, dnsx.NetTypeTCP, resolver, prox, listener),
 		nat:         newTCPNat(),
+		preDrop:     newPreDropCache(),
 	}
 
 	core.Gx("tcp.ps", h.processSummaries)
@@ -131,6 +257,12 @@ func (h *tcpHandler) Reset() {
 		clear(h.nat.m)
 		h.nat.Unlock()
 	}
+	h.preDrop.clear()
+}
+
+func (h *tcpHandler) End() {
+	h.baseHandler.End()
+	h.preDrop.clear()
 }
 
 // Error implements netstack.GTCPConnHandler.
@@ -140,8 +272,12 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 	if !src.IsValid() || !dst.IsValid() {
 		return
 	}
+	h.preDrop.delete(src, dst)
 	res, undidAlg, realips, domains := h.onFlow(src, dst)
 
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origDst).
+	origDst := dst
 	h.maybeReplaceDest(res, &dst)
 
 	cid, uid, fid, pids := h.judge(res)
@@ -155,14 +291,27 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 		} else {
 			err = core.JoinErr(errTcpFirewalled, err)
 		}
-		core.Go("tcp.stall."+fid, func() {
-			defer clos(gconn)
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds; err %v",
-				cid, src, dst, domains, realips, uid, secs, err)
-		})
+		// Record block synchronously: fast-fail RST while below threshold,
+		// stateless silent drop once the flood gate trips (zero goroutines).
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origDst, cid, err)
+		if action == floodDrop {
+			silentDrop(gconn)
+			h.queueCoalescedSummary(flushed)
+			if log.Debug {
+				log.D4(fid, "tcp: error: %s dropped from %s => %s (dom: %s / real: %s) for %s; err %v",
+					cid, src, dst, domains, realips, uid, err)
+			}
+		} else {
+			clos(gconn)
+			h.queueSummary(smm.done(err))
+			h.queueCoalescedSummary(flushed)
+			log.I4(fid, "tcp: error: %s firewalled from %s => %s (dom: %s / real: %s) for %s; err %v",
+				cid, src, dst, domains, realips, uid, err)
+		}
 		return
+	}
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origDst); flushed != nil {
+		h.queueCoalescedSummary(flushed)
 	}
 
 	h.queueSummary(smm.done(err))
@@ -260,10 +409,25 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		return deny
 	}
 
+	var cachedPre preflowCache
+	if pre, ok := h.preDrop.pop(src, target); ok {
+		cachedPre = pre
+	} else {
+		var drop bool
+		drop, cachedPre = h.shouldDropIngressWithPreflow(src, target)
+		if drop {
+			silentDrop(gconn)
+			return deny
+		}
+	}
+
 	// flow/dns-override are nat-aware, as in, they can deal with
 	// nat-ed ips just fine, and so, use target as-is instead of ipx4
-	res, undidAlg, realips, domains := h.onFlow(src, target)
+	res, undidAlg, realips, domains := h.onFlowWithPreflow(src, target, cachedPre)
 
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origTarget).
+	origTarget := target
 	h.maybeReplaceDest(res, &target)
 	// ref udp.go:Connect fn
 	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
@@ -271,7 +435,7 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	// TODO: use res.IP only if set
 	filtered, excluded, fallingback := h.filterFamilyForDialingWithFailSafe(realips)
 	actualTargets := makeIPPorts(h.resolver, filtered, target, !undidAlg && !targetIsLocalNat64, 0)
-	cid, uid, fid, pids := h.judge(res, domains, target.String())
+	cid, uid, _, pids := h.judge(res, domains, target.String())
 
 	if len(actualTargets) <= 0 { // unlikely
 		actualTargets = []netip.AddrPort{target}
@@ -294,14 +458,27 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		} else {
 			err = errTcpFirewalled
 		}
-		core.Go("tcp.stall."+fid, func() {
-			defer clos(gconn)
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds",
-				cid, src, target, domains, realips, uid, secs)
-		})
+		// Record block synchronously: fast-fail RST while below threshold,
+		// stateless silent drop once the flood gate trips (zero goroutines).
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origTarget, cid, err)
+		if action == floodDrop {
+			silentDrop(gconn)
+			h.queueCoalescedSummary(flushed)
+			if log.Debug {
+				log.D4(cid, "tcp: %s dropped from %s => %s (dom: %s / real: %s) for %s",
+					cid, src, target, domains, realips, uid)
+			}
+		} else {
+			clos(gconn)
+			h.queueSummary(smm.done(err))
+			h.queueCoalescedSummary(flushed)
+			log.I4(cid, "tcp: %s firewalled from %s => %s (dom: %s / real: %s) for %s",
+				cid, src, target, domains, realips, uid)
+		}
 		return deny
+	}
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origTarget); flushed != nil {
+		h.queueCoalescedSummary(flushed)
 	}
 
 	is6 := target.Addr().Is6() || src.Addr().Is6()

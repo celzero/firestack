@@ -23,7 +23,12 @@ const (
 	defaultFloodMaxEntries      = 2048
 	defaultFloodMaxIngress      = 4096
 	unknownFloodUID             = "unknown"
+	unknownFloodSentinelUID     = "-1"
 )
+
+func isUnknownFloodUID(uid string) bool {
+	return uid == "" || uid == unknownFloodUID || uid == unknownFloodSentinelUID
+}
 
 // floodAction reports whether a blocked flow attempt should pass through normal
 // reporting/teardown or be dropped silently by an active flood gate.
@@ -346,6 +351,55 @@ func (g *floodGate) recordBlock(
 // unexpired fast-path ingress entry. When no primary entries are tripped it
 // returns immediately without taking the mutex.
 func (g *floodGate) checkIngress(proto string, src, dst netip.AddrPort) (bool, *coalescedSummary) {
+	return g.checkIngressLocked(proto, src, dst, "", false)
+}
+
+// peekIngress reports whether an active, unexpired fast-path ingress entry
+// exists for (proto, srcAddr, dst) and returns its owning UID without mutating
+// counters or TTLs. Callers must confirm ownership before dropping.
+func (g *floodGate) peekIngress(proto string, src, dst netip.AddrPort) (string, bool) {
+	if g == nil || g.active.Load() <= 0 {
+		return "", false
+	}
+	src = unmapAddrPort(src)
+	dst = unmapAddrPort(dst)
+	now := g.now()
+	ik := ingressKey{proto: proto, srcAddr: src.Addr(), dst: dst}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	ie, ok := g.ingress[ik]
+	if !ok {
+		return "", false
+	}
+	owner := ie.owner
+	if owner == nil || owner.removed || !owner.tripped || owner.generation != ie.ownerGen {
+		g.removeIngress(ie)
+		return "", false
+	}
+	if now.Sub(owner.lastBlocked) > g.cfg.gateTTL || !now.Before(ie.expiresAt) {
+		return "", false
+	}
+	return ie.ownerUID, true
+}
+
+// checkIngressForUID matches and accounts an active ingress entry only if its
+// owning UID equals uid, preventing one UID's cached deny from dropping another
+// UID sharing the same (proto, srcAddr, dst).
+func (g *floodGate) checkIngressForUID(uid, proto string, src, dst netip.AddrPort) (bool, *coalescedSummary) {
+	if uid == "" {
+		uid = unknownFloodUID
+	}
+	return g.checkIngressLocked(proto, src, dst, uid, true)
+}
+
+func (g *floodGate) checkIngressLocked(
+	proto string,
+	src, dst netip.AddrPort,
+	uid string,
+	matchUID bool,
+) (bool, *coalescedSummary) {
 	if g == nil || g.active.Load() <= 0 {
 		return false, nil
 	}
@@ -369,6 +423,10 @@ func (g *floodGate) checkIngress(proto string, src, dst netip.AddrPort) (bool, *
 	owner := ie.owner
 	if owner == nil || owner.removed || !owner.tripped || owner.generation != ie.ownerGen {
 		g.removeIngress(ie)
+		return false, nil
+	}
+
+	if matchUID && ie.ownerUID != uid {
 		return false, nil
 	}
 
@@ -520,6 +578,11 @@ func (g *floodGate) upsertIngressLocked(
 	owner *floodEntry,
 	now time.Time,
 ) {
+	// Never cache port-agnostic ingress entries for unattributed UIDs ("", "unknown", "-1");
+	// otherwise two unrelated unattributed flows sharing src IP + dst would cross-drop.
+	if owner == nil || isUnknownFloodUID(owner.key.uid) {
+		return
+	}
 	ik := ingressKey{proto: proto, srcAddr: src.Addr(), dst: dst}
 	nowNano := now.UnixNano()
 	if g.isIngressDisabledLocked(nowNano) || g.isContestedLocked(ik, nowNano) {

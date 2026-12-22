@@ -9,7 +9,6 @@ package intra
 import (
 	"context"
 	"fmt"
-	"math/rand"
 	"net"
 	"net/netip"
 	"strconv"
@@ -88,8 +87,8 @@ type baseHandler struct {
 	smmch    chan *FlowSummary
 	listener FlowListener // listener for socket summaries
 
-	conntracker core.ConnMapper              // connid -> [local,remote]
-	fwtracker   *core.ExpMap[string, string] // uid+dst(domainOrIP) -> blockSecs
+	conntracker core.ConnMapper // connid -> [local,remote]
+	fg          *floodGate      // bounded gate for repeated blocked flows
 
 	ltmu        sync.RWMutex
 	looptracker map[string]uint64 // dst -> count
@@ -111,7 +110,7 @@ func newBaseHandler(pctx context.Context, proto string, r dnsx.Resolver, px ipn.
 		prox:        px,
 		smmch:       make(chan *FlowSummary, smmchSize),
 		listener:    l,
-		fwtracker:   core.NewExpiringMap[string, string](pctx, proto+".fwtrack"),
+		fg:          newFloodGate(defaultFloodGateConfig()),
 		conntracker: core.NewConnMap(proto + ".conntrack"),
 		looptracker: make(map[string]uint64),
 	}
@@ -146,8 +145,27 @@ func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 	return
 }
 
+// preflowCache carries an attribution attempt performed during ingress flood
+// checking so TCP/UDP fallthrough into onFlow() does not repeat Preflow
+// (especially after a timeout).
+type preflowCache struct {
+	pre  *PreMark
+	cid  string
+	done bool
+	// ingressChecked is true when shouldDropIngressWithPreflow already ran a
+	// fresh procfs lookup and returned false, so TCP ShouldDrop->Proxy
+	// fallthrough does not rescan /proc/net immediately.
+	ingressChecked bool
+}
+
 // onFlow calls listener.Flow to determine egress rules and routes; thread-safe.
 func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidAlg bool, ips, doms string) {
+	return h.onFlowWithPreflow(localaddr, target, preflowCache{})
+}
+
+// onFlowWithPreflow is like onFlow but reuses an earlier Preflow attempt when
+// cached.done is true (including timed-out attempts where cached.pre is nil).
+func (h *baseHandler) onFlowWithPreflow(localaddr, target netip.AddrPort, cached preflowCache) (fm *Mark, undidAlg bool, ips, doms string) {
 	blockmode := settings.BlockMode.Load()
 	fm = optionsBlock
 	// BlockModeNone returns false, BlockModeSink returns true
@@ -186,10 +204,20 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 
 	var pdoms, blocklists string
 
-	cid := core.Rand64()
-	pre, _ := core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
-		return h.listener.Preflow(proto, int32(uid), cid, src, dst), nil
-	}, onPreFlowTimeout)
+	var cid string
+	var pre *PreMark
+	if cached.done {
+		cid = cached.cid
+		if len(cid) == 0 {
+			cid = core.Rand64()
+		}
+		pre = cached.pre
+	} else {
+		cid = core.Rand64()
+		pre, _ = core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
+			return h.listener.Preflow(proto, int32(uid), cid, src, dst), nil
+		}, onPreFlowTimeout)
+	}
 
 	hasPre := pre != nil
 	if hasPre && pre != nil /*nilaway*/ && len(pre.UID) > 0 {
@@ -367,6 +395,121 @@ func (h *baseHandler) queueSummary(s *FlowSummary) {
 	}
 }
 
+func (h *baseHandler) coalescedToFlowSummary(c *coalescedSummary) *FlowSummary {
+	if c == nil {
+		return nil
+	}
+	var dur int64
+	if !c.FirstBlocked.IsZero() && c.LastBlocked.After(c.FirstBlocked) {
+		dur = c.LastBlocked.Sub(c.FirstBlocked).Milliseconds()
+	}
+	return &FlowSummary{
+		Proto:    c.Proto,
+		ID:       c.ID,
+		PID:      ipn.Block,
+		UID:      c.UID,
+		Source:   c.Source,
+		Target:   c.Target,
+		Duration: dur,
+		Msg:      formatCoalescedMsg(c.Err, c.Suppressed),
+	}
+}
+
+// queueCoalescedSummary queues a summary for suppressed blocked flows; nil-safe.
+func (h *baseHandler) queueCoalescedSummary(c *coalescedSummary) {
+	if h == nil || c == nil {
+		return
+	}
+	h.queueSummary(h.coalescedToFlowSummary(c))
+}
+
+// sendCoalescedSummary delivers a terminal coalesced summary directly to the
+// listener without going through the canceled-context summary queue.
+// Entries with empty ID (e.g. BlockModeSink / onFlow timeout) are skipped to
+// match processSummaries().
+func (h *baseHandler) sendCoalescedSummary(c *coalescedSummary) {
+	if h == nil || c == nil || len(c.ID) == 0 || core.IsNil(h.listener) {
+		return
+	}
+	h.sendSummary(h.coalescedToFlowSummary(c), immediate)
+}
+
+// shouldDropIngress checks whether (h.proto, src, target) matches a cached
+// flood-gate ingress deny. Outside BlockModeSink it verifies the owning UID
+// before dropping so one UID's deny never blackholes another UID sharing src IP.
+func (h *baseHandler) shouldDropIngress(src, target netip.AddrPort) bool {
+	drop, _ := h.shouldDropIngressWithPreflow(src, target)
+	return drop
+}
+
+// shouldDropIngressWithPreflow performs the ingress flood-gate check and
+// returns any Preflow attribution result (including timed-out attempts) so
+// TCP/UDP fallthrough into onFlowWithPreflow never repeats Preflow.
+func (h *baseHandler) shouldDropIngressWithPreflow(src, target netip.AddrPort) (bool, preflowCache) {
+	if h == nil || h.fg == nil || !src.IsValid() || !target.IsValid() {
+		return false, preflowCache{}
+	}
+	ownerUID, ok := h.fg.peekIngress(h.proto, src, target)
+	if !ok {
+		return false, preflowCache{}
+	}
+
+	blockmode := settings.BlockMode.Load()
+	switch blockmode {
+	case settings.BlockModeNone:
+		return false, preflowCache{}
+	case settings.BlockModeSink:
+		drop, flushed := h.fg.checkIngress(h.proto, src, target)
+		if flushed != nil {
+			h.queueCoalescedSummary(flushed)
+		}
+		return drop, preflowCache{}
+	case settings.BlockModeFilterProc:
+		if isUnknownFloodUID(ownerUID) {
+			return false, preflowCache{}
+		}
+		// Require fresh /proc/net ownership evidence; never drop on a 30s cached UID.
+		procEntry := netstat.FindProcNetEntryFresh(h.proto, src, target)
+		if procEntry == nil || procEntry.UserID < 0 {
+			return false, preflowCache{ingressChecked: true}
+		}
+		uid := strconv.Itoa(procEntry.UserID)
+		if isUnknownFloodUID(uid) || uid != ownerUID {
+			return false, preflowCache{ingressChecked: true}
+		}
+		drop, flushed := h.fg.checkIngressForUID(uid, h.proto, src, target)
+		if flushed != nil {
+			h.queueCoalescedSummary(flushed)
+		}
+		return drop, preflowCache{ingressChecked: true}
+	default: // BlockModeFilter
+		if isUnknownFloodUID(ownerUID) || core.IsNil(h.listener) {
+			return false, preflowCache{}
+		}
+		network := h.proto
+		if network == "icmp" && target.Addr().Is6() {
+			network = "icmp6"
+		}
+		proto := ntoa(network)
+		cid := core.Rand64()
+		pre, ok := core.Grx(h.proto+".preflow", func(_ context.Context) (*PreMark, error) {
+			return h.listener.Preflow(proto, int32(UNKNOWN_UID), cid, src.String(), target.String()), nil
+		}, onPreFlowTimeout)
+		cached := preflowCache{pre: pre, cid: cid, done: true}
+		if !ok || pre == nil || isUnknownFloodUID(pre.UID) {
+			return false, cached
+		}
+		if pre.UID != ownerUID {
+			return false, cached
+		}
+		drop, flushed := h.fg.checkIngressForUID(pre.UID, h.proto, src, target)
+		if flushed != nil {
+			h.queueCoalescedSummary(flushed)
+		}
+		return drop, cached
+	}
+}
+
 // must be called from a goroutine; loops reading from ch until done is closed.
 func (h *baseHandler) processSummaries() {
 	defer core.Recover(core.DontExit, "c.sendSummary")
@@ -427,27 +570,6 @@ func (h *baseHandler) flowID(uid string, aux ...string) (fid string) {
 	} // or: uid may be unknown
 	aux = append(aux, uid)
 	return strings.Join(aux, "/")
-}
-
-func (h *baseHandler) stall(flowid string) (secs uint32) {
-	if n := h.fwtracker.Get(flowid); n <= 0 {
-		secs = 0 // no stall
-	} else if n > 30 {
-		secs = 30 // max up to 30s
-	} else if n < 5 {
-		secs = (rand.Uint32() % 5) + 1 // up to 5s
-	} else {
-		secs = n
-	}
-	// track uid->target for n secs, or 30s if n is 0
-	life30s := ((29 + secs) % 30) + 1
-	newlife := time.Duration(life30s) * time.Second
-	h.fwtracker.Set(flowid, newlife)
-	if secs > 0 {
-		w := time.Duration(secs) * time.Second
-		time.Sleep(w)
-	}
-	return
 }
 
 func (h *baseHandler) loopAssoc(smm *FlowSummary) (y bool) {
@@ -541,6 +663,13 @@ func (h *baseHandler) dnsOverride(conn net.Conn, uid string, smm *FlowSummary) b
 func (h *baseHandler) End() {
 	h.once.Do(func() {
 		h.CloseConns(nil)
+		// Deliver terminal flood summaries directly rather than via queueSummary,
+		// because context.AfterFunc invokes End() after h.ctx is already canceled
+		// and processSummaries() may have already exited.
+		flushed := h.fg.reset()
+		for i := range flushed {
+			h.sendCoalescedSummary(&flushed[i])
+		}
 		h.status.Store(HDLEND)
 		close(h.smmch) // close listener chan
 		log.I("com: %s: handler end %x %x", h.proto, h.ctx, h.smmch)
@@ -557,6 +686,10 @@ func (h *baseHandler) Reset() {
 	// from the previous stack need not carry over. Unlike End(),
 	// Reset is not terminal: smmch stays open.
 	h.CloseConns(nil) // close all conns tracked from the old stack
+	flushed := h.fg.reset()
+	for i := range flushed {
+		h.queueCoalescedSummary(&flushed[i])
+	}
 	h.ltmu.Lock()
 	clear(h.looptracker) // reset loop-detection counts
 	h.ltmu.Unlock()

@@ -144,8 +144,11 @@ func (h *udpHandler) Error(gconn *netstack.GUDPConn, src, target netip.AddrPort,
 		return
 	}
 	res, undidAlg, realips, domains := h.onFlow(src, target)
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origTarget).
+	origTarget := target
 	h.maybeReplaceDest(res, &target)
-	cid, uid, fid, pids := h.judge(res)
+	cid, uid, _, pids := h.judge(res)
 	smm := udpSummary(cid, uid, src.Addr(), target.Addr())
 
 	if isAnyBlockPid(pids) {
@@ -155,14 +158,25 @@ func (h *udpHandler) Error(gconn *netstack.GUDPConn, src, target netip.AddrPort,
 		} else {
 			err = core.JoinErr(errUdpFirewalled, err)
 		}
-		core.Go("udp.stall."+fid, func() {
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(cid, "udp: error: %s [%s] firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds",
-				cid, uid, src, target, domains, realips, uid, secs)
-		})
-		clos(gconn) // close immediately while stall delays queuing summary
+		// Close immediately and record block synchronously (zero stall goroutines).
+		clos(gconn)
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origTarget, cid, err)
+		if action == floodDrop {
+			h.queueCoalescedSummary(flushed)
+			if log.Debug {
+				log.D4(cid, "udp: error: %s [%s] dropped from %s => %s (dom: %s / real: %s) for %s",
+					cid, uid, src, target, domains, realips, uid)
+			}
+		} else {
+			h.queueSummary(smm.done(err))
+			h.queueCoalescedSummary(flushed)
+			log.I4(cid, "udp: error: %s [%s] firewalled from %s => %s (dom: %s / real: %s) for %s",
+				cid, uid, src, target, domains, realips, uid)
+		}
 		return
+	}
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origTarget); flushed != nil {
+		h.queueCoalescedSummary(flushed)
 	}
 
 	clos(gconn)
@@ -208,11 +222,23 @@ func (h *udpHandler) proxy(gconn *netstack.GUDPConn, src, dst netip.AddrPort, dm
 
 // Connect connects the proxy server; thread-safe.
 func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPort, dmx netstack.DemuxerFn) (pc net.Conn, smm *FlowSummary, err error) {
+	// Fast-path ingress drop before onFlow(), Establish(), or mux.associate()
+	// when this (proto, src, target) tuple is cached under an active flood gate
+	// for the same owning UID.
+	drop, cachedPre := h.shouldDropIngressWithPreflow(src, target)
+	if drop {
+		clos(gconn)
+		return nil, nil, nil
+	}
+
 	mux := dmx != nil // also disabled for loopback mode, for now
 
 	// flow is alg/nat-aware, do not change target or any addrs
-	res, undidAlg, realips, domains := h.onFlow(src, target)
+	res, undidAlg, realips, domains := h.onFlowWithPreflow(src, target, cachedPre)
 
+	// Capture original pre-rewrite destination so flood-gate keys match
+	// pre-onFlow() shouldDropIngress(src, origTarget).
+	origTarget := target
 	h.maybeReplaceDest(res, &target)
 
 	// when target is local nat64 ip6 address, it cannot be really dialed in to
@@ -230,7 +256,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 
 	filtered, excluded, fallingback := h.filterFamilyForDialingWithFailSafe(realips)
 	actualTargets := makeIPPorts(h.resolver, filtered, target, !undidAlg && !targetIsLocalNat64, 0)
-	cid, uid, fid, pids := h.judge(res, domains, target.String())
+	cid, uid, _, pids := h.judge(res, domains, target.String())
 
 	if len(actualTargets) <= 0 { // unlikely
 		actualTargets = []netip.AddrPort{target}
@@ -254,14 +280,26 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		} else {
 			err = errUdpFirewalled
 		}
-		core.Go("udp.stall."+fid, func() {
-			defer clos(gconn)
-			defer h.queueSummary(smm.done(err))
-			secs := h.stall(fid)
-			log.I4(cid, "udp: %s [%s] firewalled from %s => %s (dom: %s / real: %s) for %s; stall? %ds",
-				cid, uid, src, target, domains, realips, uid, secs)
-		})
-		return nil, smm, nil // disconnect override, no dst
+		// Close immediately and record block synchronously (zero stall goroutines).
+		// Return nil smm so proxy() does not emit a duplicate summary.
+		clos(gconn)
+		action, flushed := h.fg.recordBlock(uid, h.proto, src, origTarget, cid, err)
+		if action == floodDrop {
+			h.queueCoalescedSummary(flushed)
+			if log.Debug {
+				log.D4(cid, "udp: %s [%s] dropped from %s => %s (dom: %s / real: %s) for %s",
+					cid, uid, src, target, domains, realips, uid)
+			}
+		} else {
+			h.queueSummary(smm.done(err))
+			h.queueCoalescedSummary(flushed)
+			log.I4(cid, "udp: %s [%s] firewalled from %s => %s (dom: %s / real: %s) for %s",
+				cid, uid, src, target, domains, realips, uid)
+		}
+		return nil, nil, nil // disconnect override, no dst or duplicate summary
+	}
+	if flushed := h.fg.clearAllowed(uid, h.proto, src, origTarget); flushed != nil {
+		h.queueCoalescedSummary(flushed)
 	}
 
 	// connect gconn right away, since we assume a duplex-stream from here on
