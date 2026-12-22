@@ -30,9 +30,16 @@ var SingleThreaded = atomic.Bool{}
 // for the outgoing conn as the incoming sockisfied conn.
 var PortForward = atomic.Bool{}
 
-// HappyEyeballs is a global flag to enable Happy Eyeballs algorithm
-// for dual-stack (IPv4+IPv6) connections.
-var HappyEyeballs = atomic.Bool{}
+// IPProto is the active L3 protocol mode (IP4, IP6, or IP46).
+// Mutated solely via dialers.IPProtos so dialer family selection and
+// HappyEyeballs cannot desync.
+var IPProto = core.NewForeverFlow(IP46)
+
+// HappyEyeballs reports whether Happy Eyeballs (deferred SYN-ACK) is enabled.
+// Derived directly from IPProto == IP46 so it cannot diverge from dialer state.
+func HappyEyeballs() bool {
+	return IPProto.Load() == IP46
+}
 
 // WireGuardSearchDomains is a global flag to enable the use of search domains for DNS resolution over WireGuard.
 var WireGuardSearchDomains = atomic.Bool{}

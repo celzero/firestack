@@ -81,7 +81,7 @@ func InboundTCP(who string, s *stack.Stack, in net.Conn, to, from netip.AddrPort
 	newgc := makeGTCPConn(who, s, nil /*not a forwarder req*/, to, from)
 
 	// early syn/ack is okay if happy eyeballs isn't strictly required
-	if !settings.HappyEyeballs.Load() {
+	if !settings.HappyEyeballs() {
 		open, err := newgc.tryConnect()
 
 		if log.Debug {
@@ -97,7 +97,11 @@ func InboundTCP(who string, s *stack.Stack, in net.Conn, to, from netip.AddrPort
 			return err
 		}
 	}
-	h.ReverseProxy(newgc, in, to, from)
+	// Propagate deferred establishment / handler failure back to callers
+	// (e.g. revtcp.Proxy) so they do not report success when ReverseProxy fails.
+	if !h.ReverseProxy(newgc, in, to, from) {
+		return errMissingEp
+	}
 	return nil
 }
 
@@ -150,7 +154,7 @@ func tcpForwarder(who string, s *stack.Stack, h GTCPConnHandler) *tcp.Forwarder 
 
 		// setup endpoint right away, so that netstack's internal state is consistent
 		// in case there are multiple forwarders dispatching from the TUN device.
-		if !settings.HappyEyeballs.Load() { // syn-ack before delivering to handler?
+		if !settings.HappyEyeballs() { // syn-ack before delivering to handler?
 			opened, err := gtcp.tryConnect()
 
 			if log.Debug {

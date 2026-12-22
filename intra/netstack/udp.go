@@ -86,7 +86,7 @@ func OutboundUDP(who string, s *stack.Stack, h GUDPConnHandler) {
 
 func InboundUDP(who string, s *stack.Stack, in net.Conn, to, from netip.AddrPort, h GUDPConnHandler) error {
 	newgc := makeGUDPConn(who, s, nil /*not a forwarder req*/, to, from)
-	if !settings.HappyEyeballs.Load() { // ref comment in netstack/tcp.go
+	if !settings.HappyEyeballs() { // ref comment in netstack/tcp.go
 		err := newgc.Establish()
 
 		if log.Debug {
@@ -100,7 +100,11 @@ func InboundUDP(who string, s *stack.Stack, in net.Conn, to, from netip.AddrPort
 			return err
 		}
 	}
-	h.ReverseProxy(newgc, in, to, from)
+	// Propagate deferred establishment / handler failure back to callers
+	// (e.g. revudp.Proxy / revudp.ProxyMux) so they do not report success.
+	if !h.ReverseProxy(newgc, in, to, from) {
+		return errMissingEp
+	}
 	return nil
 }
 
@@ -194,7 +198,7 @@ func udpForwarder(who string, s *stack.Stack, h GUDPConnHandler) *udp.Forwarder 
 
 		// setup to recv right away, so that netstack's internal state is consistent
 		// in case there are multiple forwarders dispatching from the TUN device.
-		if !settings.HappyEyeballs.Load() {
+		if !settings.HappyEyeballs() {
 
 			// Establish is a fast, local netstack op (bind + connect + register);
 			// do it inline so an error (ex: no route) is reported via ICMP

@@ -148,13 +148,28 @@ func (b *revbase[T]) Reset() {
 func (t *revtcp) Proxy(in *GTCPConn, src, dst netip.AddrPort) bool {
 	end := t.ended.Load()
 	log.D("rev: %s: revtcp: Proxy %v <= %v; end? %t", t.o, src, dst, end)
-	if end {
+	if end || in == nil {
+		return false
+	}
+	// When HappyEyeballs defers tcpForwarder's tryConnect(), `in` arrives
+	// unestablished. InboundTCP and tcpHandler.ReverseProxy only establish the
+	// new TUN-side GTCPConn, never the WireGuard-side source `in`, so establish
+	// `in` here (which also completes the forwarder request on both success and
+	// failure) before forwarding it as a net.Conn.
+	if open, err := in.Establish(); !open || err != nil {
+		if err == nil {
+			err = errMissingEp
+		}
+		log.E("rev: %s: revtcp: Proxy %v <= %v; src establish err? %v (open? %t)", t.o, src, dst, err, open)
 		return false
 	}
 	// dst is local (just the port number assuming listening sockets)
 	// to t.revstack to dial into; src is remote to t.revstack
 	// ex: src 1.1.1.1:5555 / dst 10.0.1.1:1111
 	err := InboundTCP(t.o, t.revstack, in, t.revipp(dst), src, t.reverser)
+	if err != nil {
+		core.CloseConn(in)
+	}
 	logeif(err)("rev: %s: revtcp: Proxy %v <= %v; err? %v", t.o, src, dst, err)
 	return err == nil
 }
@@ -172,11 +187,21 @@ func (r *revtcp) revipp(ipp netip.AddrPort) netip.AddrPort {
 func (u *revudp) Proxy(in *GUDPConn, src, dst netip.AddrPort) bool {
 	end := u.ended.Load()
 	log.D("rev: %s: revudp: Proxy %v <= %v; end? %t", u.o, src, dst, end)
-	if end {
+	if end || in == nil {
+		return false
+	}
+	// When HappyEyeballs defers udpForwarder's Establish(), `in` arrives
+	// unestablished. InboundUDP and udpHandler.ReverseProxy only establish the
+	// new TUN-side GUDPConn, never the WireGuard-side source `in`.
+	if err := in.Establish(); err != nil {
+		log.E("rev: %s: revudp: Proxy %v <= %v; src establish err? %v", u.o, src, dst, err)
 		return false
 	}
 	// see: revtcp.Proxy
 	err := InboundUDP(u.o, u.revstack, in, u.revipp(dst), src, u.reverser)
+	if err != nil {
+		core.CloseConn(in)
+	}
 	logeif(err)("rev: %s: revudp: Proxy %v <= %v; err? %v", u.o, src, dst, err)
 	return err == nil
 }
@@ -184,11 +209,19 @@ func (u *revudp) Proxy(in *GUDPConn, src, dst netip.AddrPort) bool {
 func (u *revudp) ProxyMux(in *GUDPConn, src, dst netip.AddrPort, mux DemuxerFn) bool {
 	end := u.ended.Load()
 	log.D("rev: %s: revudp: ProxyMux %v <= %v; end? %t", u.o, src, dst, end)
-	if end {
+	if end || in == nil {
+		return false
+	}
+	// Ensure deferred HappyEyeballs source conn is established before forwarding.
+	if err := in.Establish(); err != nil {
+		log.E("rev: %s: revudp: ProxyMux %v <= %v; src establish err? %v", u.o, src, dst, err)
 		return false
 	}
 	// TODO: impl mux/demux
 	err := InboundUDP(u.o, u.revstack, in, u.revipp(dst), src, u.reverser)
+	if err != nil {
+		core.CloseConn(in)
+	}
 	logeif(err)("rev: %s: revudp: ProxyMux %v <= %v; err? %v", u.o, src, dst, err)
 	return err == nil
 }
