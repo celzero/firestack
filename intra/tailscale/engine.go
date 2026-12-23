@@ -291,6 +291,21 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	// Acquire the fallible resources that don't depend on the backend first:
+	// a failure here leaves the backend untouched and the engine retryable.
+	user, pass, err := randomCreds()
+	if err != nil {
+		cancel()
+		return fmt.Errorf("socks5 creds: %w", err)
+	}
+	// loopback SOCKS5 listener, as tailscaled --socks5-server; Rethink's
+	// proxy chain dials it via the socks5:// scheme
+	ln, err := net.Listen("tcp", Socks5Addr)
+	if err != nil {
+		cancel()
+		return fmt.Errorf("socks5 listen: %w", err)
+	}
+
 	prefs := ipn.NewPrefs()
 	prefs.WantRunning = true
 	prefs.ControlURL = controlURL
@@ -303,6 +318,7 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 	log.Printf("ts-engine: starting backend (control=%q, hostname=%q, authkey=%v)",
 		controlURL, hostname, authKey != "")
 	if err := e.lb.Start(opts); err != nil {
+		ln.Close()
 		cancel()
 		return fmt.Errorf("backend start: %w", err)
 	}
@@ -363,24 +379,10 @@ func (e *Engine) Start(hostname, controlURL, authKey string) error {
 		return c, nil
 	}
 
-	// Acquire the remaining fallible resources before starting netstack:
 	// netstack.Start panics if it runs twice, so once it has started every
 	// later failure must tear the engine down rather than leave it
 	// half-started. Before that point, release what was acquired and allow a
 	// retry.
-	user, pass, err := randomCreds()
-	if err != nil {
-		cancel()
-		return fmt.Errorf("socks5 creds: %w", err)
-	}
-	// loopback SOCKS5 listener, as tailscaled --socks5-server; Rethink's
-	// proxy chain dials it via the socks5:// scheme
-	ln, err := net.Listen("tcp", Socks5Addr)
-	if err != nil {
-		cancel()
-		return fmt.Errorf("socks5 listen: %w", err)
-	}
-
 	if err := e.ns.Start(e.lb); err != nil {
 		ln.Close()
 		cancel()
@@ -553,8 +555,11 @@ func exitNodePrefs(idOrIP, resolved string) *ipn.MaskedPrefs {
 		p.AutoExitNodeSet = true
 		p.Prefs.AutoExitNode = ipn.AnyExitNode
 	default:
-		p.AutoExitNodeSet = true
-		p.Prefs.AutoExitNode = ""
+		// Leave AutoExitNodeSet unset: adjustEditPrefsLocked in tailscale
+		// v1.102.3 clears automatic selection itself when ExitNodeID/IP is
+		// set without it. Setting AutoExitNodeSet with an empty value would
+		// instead make it clear the requested ExitNodeID whenever the
+		// current ExitNodeID is still unresolved (auto:any).
 		if addr, err := netip.ParseAddr(resolved); err == nil {
 			p.ExitNodeIPSet = true
 			p.Prefs.ExitNodeIP = addr
@@ -1113,6 +1118,9 @@ type rotatingWriter struct {
 	maxBytes int64
 	file     *os.File
 	size     int64
+	// closed is set only by Close; a nil file without closed means a failed
+	// open/rotation that a later Write retries.
+	closed bool
 }
 
 func newRotatingWriter(path string, maxBytes int64) (*rotatingWriter, error) {
@@ -1142,8 +1150,15 @@ func (w *rotatingWriter) openLocked() error {
 func (w *rotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil {
+	if w.closed {
 		return 0, os.ErrClosed
+	}
+	if w.file == nil {
+		// A previous open or rotation failed: retry rather than reporting
+		// os.ErrClosed, so logging resumes once the error clears.
+		if err := w.openLocked(); err != nil {
+			return 0, err
+		}
 	}
 	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
 		if err := w.rotateLocked(); err != nil {
@@ -1155,12 +1170,22 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// rotateLocked moves the current file aside and starts a new one.
+// rotateLocked moves the current file aside and starts a new one. On error it
+// may leave w.file nil; the writer stays recoverable and a later Write retries.
 func (w *rotatingWriter) rotateLocked() error {
-	w.file.Close()
-	w.file = nil
-	os.Remove(w.path + ".1")
-	if err := os.Rename(w.path, w.path+".1"); err != nil {
+	if w.file != nil {
+		w.file.Close()
+		w.file = nil
+	}
+	// Rotate only while the current file still exists. If a previous rotation
+	// renamed it but the reopen failed, rotating again would delete the file
+	// just moved aside; reopening the (missing) path is enough.
+	if _, err := os.Stat(w.path); err == nil {
+		os.Remove(w.path + ".1")
+		if err := os.Rename(w.path, w.path+".1"); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	return w.openLocked()
@@ -1169,6 +1194,7 @@ func (w *rotatingWriter) rotateLocked() error {
 func (w *rotatingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}

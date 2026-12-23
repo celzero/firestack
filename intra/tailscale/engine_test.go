@@ -146,7 +146,9 @@ func TestExitNodePrefsExplicitID(t *testing.T) {
 	if !p.ExitNodeIPSet || p.Prefs.ExitNodeIP.IsValid() {
 		t.Fatalf("id: ExitNodeIPSet=%v ExitNodeIP=%v", p.ExitNodeIPSet, p.Prefs.ExitNodeIP)
 	}
-	if !p.AutoExitNodeSet || p.Prefs.AutoExitNode != "" {
+	// Unset on purpose: the backend clears automatic selection itself when
+	// ExitNodeID is set, and only then keeps the requested ID.
+	if p.AutoExitNodeSet || p.Prefs.AutoExitNode != "" {
 		t.Fatalf("id: AutoExitNodeSet=%v AutoExitNode=%q", p.AutoExitNodeSet, p.Prefs.AutoExitNode)
 	}
 }
@@ -160,7 +162,9 @@ func TestExitNodePrefsExplicitIP(t *testing.T) {
 	if !p.ExitNodeIDSet || p.Prefs.ExitNodeID != "" {
 		t.Fatalf("ip: ExitNodeIDSet=%v ExitNodeID=%q", p.ExitNodeIDSet, p.Prefs.ExitNodeID)
 	}
-	if !p.AutoExitNodeSet || p.Prefs.AutoExitNode != "" {
+	// Unset on purpose: the backend clears automatic selection itself when
+	// ExitNodeIP is set, and only then keeps the requested IP.
+	if p.AutoExitNodeSet || p.Prefs.AutoExitNode != "" {
 		t.Fatalf("ip: AutoExitNodeSet=%v AutoExitNode=%q", p.AutoExitNodeSet, p.Prefs.AutoExitNode)
 	}
 }
@@ -208,6 +212,137 @@ func TestRotatingWriterRotates(t *testing.T) {
 	}
 	if !strings.HasSuffix(string(current), "tail") {
 		t.Fatalf("current content %q missing tail write", current)
+	}
+}
+
+func TestRotatingWriterRecoversAfterRotationFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "engine.log")
+	w, err := newRotatingWriter(path, 10)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	defer w.Close()
+
+	first := []byte("0123456789")
+	if n, err := w.Write(first); err != nil || n != len(first) {
+		t.Fatalf("first write: n=%d err=%v", n, err)
+	}
+
+	// Block rotation: a non-empty directory at path.1 can neither be
+	// removed nor replaced by the rename.
+	blocker := path + ".1"
+	if err := os.MkdirAll(filepath.Join(blocker, "keep"), 0o700); err != nil {
+		t.Fatalf("block rotation: %v", err)
+	}
+	if _, err := w.Write([]byte("x")); err == nil {
+		t.Fatal("write succeeded despite blocked rotation")
+	}
+
+	// The writer is not closed: once the blocker is gone the next write
+	// reopens the file, retries the rotation, and resumes logging.
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatalf("unblock rotation: %v", err)
+	}
+	if n, err := w.Write([]byte("y")); err != nil || n != 1 {
+		t.Fatalf("write after recovery: n=%d err=%v", n, err)
+	}
+	rotated, err := os.ReadFile(blocker)
+	if err != nil {
+		t.Fatalf("read rotated: %v", err)
+	}
+	if string(rotated) != string(first) {
+		t.Fatalf("rotated content = %q, want %q", rotated, first)
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read current: %v", err)
+	}
+	if string(current) != "y" {
+		t.Fatalf("current content = %q, want %q", current, "y")
+	}
+}
+
+func TestRotatingWriterKeepsRotatedDataWhenReopenFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "engine.log")
+	w, err := newRotatingWriter(path, 10)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	defer w.Close()
+
+	if _, err := w.Write([]byte("0123456789")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// Simulate a rotation whose rename succeeded but whose reopen failed:
+	// the data sits in path.1 and the writer holds no open file.
+	w.mu.Lock()
+	w.file.Close()
+	w.file = nil
+	if err := os.Rename(path, path+".1"); err != nil {
+		w.mu.Unlock()
+		t.Fatalf("rename: %v", err)
+	}
+	w.mu.Unlock()
+
+	if n, err := w.Write([]byte("y")); err != nil || n != 1 {
+		t.Fatalf("write after failed reopen: n=%d err=%v", n, err)
+	}
+	rotated, err := os.ReadFile(path + ".1")
+	if err != nil {
+		t.Fatalf("read rotated: %v", err)
+	}
+	if string(rotated) != "0123456789" {
+		t.Fatalf("rotated content = %q, want %q", rotated, "0123456789")
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read current: %v", err)
+	}
+	if string(current) != "y" {
+		t.Fatalf("current content = %q, want %q", current, "y")
+	}
+}
+
+func TestRotatingWriterRecoversAfterOpenFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "engine.log")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatalf("make dir at log path: %v", err)
+	}
+	w := &rotatingWriter{path: path, maxBytes: 100}
+	if _, err := w.Write([]byte("x")); err == nil {
+		t.Fatal("write succeeded with a directory as log path")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove dir: %v", err)
+	}
+	if n, err := w.Write([]byte("x")); err != nil || n != 1 {
+		t.Fatalf("write after recovery: n=%d err=%v", n, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestRotatingWriterClosedIsTerminal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "engine.log")
+	w, err := newRotatingWriter(path, 100)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, err := w.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("write after close: err=%v, want os.ErrClosed", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if _, err := w.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("write after second close: err=%v, want os.ErrClosed", err)
 	}
 }
 
