@@ -75,18 +75,28 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	// flow is alg/nat-aware, do not change target or any addrs
 	res, undidAlg, realips, doms := h.onFlow(source, target)
 
+	origTarget := target
 	if h.maybeReplaceDest(res, &target) {
-		realips = target.Addr().String()
-		undidAlg = false
+		// Reject opposite-family Mark.IP overrides because raw `msg` carries the
+		// ICMP header/type matching `origTarget`'s IP family (v4=type 8, v6=type 128).
+		if target.Addr().Unmap().Is4() != origTarget.Addr().Unmap().Is4() {
+			log.W("t.icmp: ignoring cross-family dest override %s => %s", origTarget, target)
+			target = origTarget
+		} else {
+			realips = target.Addr().String()
+			undidAlg = false
+		}
 	}
 	targetIsLocalNat64 := !core.IsNil(h.resolver) && h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
 
 	preferred, _, _ := filterFamilyForDialing(h.resolver, realips)
 	dst := h.oneRealIPPort(preferred, target, !undidAlg && !targetIsLocalNat64)
-	// Raw `msg` carries the ICMP version matching `target`'s IP family (v4=type 8,
+	// Raw `msg` carries the ICMP version matching `origTarget`'s IP family (v4=type 8,
 	// v6=type 128). Do not send it over a ping socket of the opposite family (e.g.
 	// ICMPv4 written to udp6 after X46 translation); keep `dst` family-aligned.
-	if dst.Addr().Unmap().Is4() != target.Addr().Unmap().Is4() {
+	// Fall back to `target` (not `origTarget`) so an accepted same-family Mark.IP
+	// override is preserved; opposite-family overrides were rejected above.
+	if dst.Addr().Unmap().Is4() != origTarget.Addr().Unmap().Is4() {
 		dst = target
 	}
 	// on Android, uid is always "unknown" for icmp

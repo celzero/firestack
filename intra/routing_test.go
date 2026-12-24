@@ -735,3 +735,92 @@ func TestPrePushGuards284(t *testing.T) {
 		}
 	})
 }
+
+type fakeRoutingIcmpResolver struct {
+	fakeRoutingResolver
+}
+
+func (f *fakeRoutingIcmpResolver) Gateway() dnsx.Gateway { return nil }
+
+type fakeRoutingIcmpProxyProvider struct {
+	ipn.ProxyProvider
+	lastDst netip.AddrPort
+	calls   atomic.Int32
+}
+
+func (p *fakeRoutingIcmpProxyProvider) AutoActive() bool { return false }
+
+func (p *fakeRoutingIcmpProxyProvider) ProxyTo(_ string, ipp netip.AddrPort, _, _ string, _ []string) (ipn.Proxy, error) {
+	p.calls.Add(1)
+	p.lastDst = ipp
+	return nil, errors.New("stop before socket dial")
+}
+
+type fakeRoutingIcmpListener struct {
+	Listener
+	mark *Mark
+}
+
+func (l *fakeRoutingIcmpListener) Preflow(_ int32, _ int32, _, _, _ string) *PreMark {
+	return &PreMark{UID: "unknown"}
+}
+
+func (l *fakeRoutingIcmpListener) Flow(_ int32, _ int32, _, _, _, _, _, _, _ string, _ bool) *Mark {
+	return l.mark
+}
+
+func (l *fakeRoutingIcmpListener) Flowing(*Mark)     {}
+func (l *fakeRoutingIcmpListener) Postflow(*FlowSummary) {}
+
+func TestIcmpMarkIPOverrideAndFamilyFallback(t *testing.T) {
+	saveRoutingGlobals(t)
+	origBlock := settings.BlockMode.Load()
+	origLoop := settings.Loopingback.Load()
+	t.Cleanup(func() {
+		settings.BlockMode.Store(origBlock)
+		settings.Loopingback.Store(origLoop)
+	})
+
+	dialers.IPProtos(settings.IP6)
+	settings.PtMode.Store(settings.PtModeAuto)
+	settings.BlockMode.Store(settings.BlockModeFilter)
+	settings.Loopingback.Store(false)
+
+	src := netip.MustParseAddrPort("10.0.0.2:1234")
+	origTarget := netip.MustParseAddrPort("1.2.3.4:0")
+	overrideV4 := netip.MustParseAddrPort("8.8.8.8:0")
+
+	t.Run("same_family_override_preserved_on_dns64_mismatch_fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		px := &fakeRoutingIcmpProxyProvider{}
+		l := &fakeRoutingIcmpListener{mark: &Mark{CID: "icmp-same", PIDCSV: ipn.Exit, IP: "8.8.8.8"}}
+		h := NewICMPHandler(ctx, &fakeRoutingIcmpResolver{}, px, l).(*icmpHandler)
+
+		_ = h.Ping([]byte{8, 0, 0, 0, 0, 0, 0, 0}, src, origTarget)
+		if px.calls.Load() != 1 {
+			t.Fatalf("expected ProxyTo called once, got %d", px.calls.Load())
+		}
+		if px.lastDst != overrideV4 {
+			t.Fatalf("expected accepted same-family override %v, got %v", overrideV4, px.lastDst)
+		}
+	})
+
+	t.Run("opposite_family_override_rejected_and_uses_origTarget", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		px := &fakeRoutingIcmpProxyProvider{}
+		l := &fakeRoutingIcmpListener{mark: &Mark{CID: "icmp-cross", PIDCSV: ipn.Exit, IP: "2001:db8::99"}}
+		h := NewICMPHandler(ctx, &fakeRoutingIcmpResolver{}, px, l).(*icmpHandler)
+
+		_ = h.Ping([]byte{8, 0, 0, 0, 0, 0, 0, 0}, src, origTarget)
+		if px.calls.Load() != 1 {
+			t.Fatalf("expected ProxyTo called once, got %d", px.calls.Load())
+		}
+		if px.lastDst != origTarget {
+			t.Fatalf("expected origTarget %v after rejecting opposite-family override, got %v", origTarget, px.lastDst)
+		}
+	})
+}
