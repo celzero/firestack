@@ -168,7 +168,7 @@ func (tnet *wgtun) dial(ctx context.Context, network, local, remote string) (net
 		errs = core.JoinErr(errs, err)
 	}
 	errs = core.OneErr(errs, errMissingAddress)
-	log.W("wg: %s dial: %s: %s failed: %v", tnet.id, network, addrs, errs)
+	log.W("wg: %s dial: %s: %v failed: %v", tnet.id, network, addrs, errs)
 	return nil, errs
 }
 
