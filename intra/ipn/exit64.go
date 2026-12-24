@@ -178,15 +178,17 @@ func (h *exit64) Probe(network, local string) (protect.PacketConn, error) {
 	if err := candial(&h.status); err != nil {
 		return nil, err
 	}
-	net6, local64 := local4to6(network, local)
-	if len(local64) <= 0 {
+	if ipp, err := netip.ParseAddrPort(local); err != nil || !ipp.IsValid() {
 		return nil, errNoAuto464XLAT
 	}
 
-	c, err := dialers.Probe(h.outbound, net6, local64)
+	// Keep the caller's network/local family so ICMPv4 probe callers (e.g.
+	// IcmpReaches via core.Ping) receive an ICMPv4 socket rather than an
+	// untranslated ICMPv6 socket.
+	c, err := dialers.Probe(h.outbound, network, local)
 	defer localDialStatus(&h.status, err)
 
-	logei(err)("proxy: exit64: probe(%s -> %s) via %s on %s; err? %v", network, net6, local64, local, err)
+	logei(err)("proxy: exit64: probe(%s) on %s; err? %v", network, local, err)
 	return c, err
 }
 

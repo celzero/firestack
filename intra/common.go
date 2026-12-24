@@ -241,7 +241,7 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 
 		if !hasPre || !hasNewIPs {
 			act := "block!"
-			if fm != optionsBlock {
+			if fm.PIDCSV != ipn.Block {
 				act = "exit!"
 			}
 			log.E4(cid, "com: %s: onFlow: %s alg, preflow? %t, ips? %t for %s; pre: %v; %s",

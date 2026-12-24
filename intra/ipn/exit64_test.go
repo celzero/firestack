@@ -147,7 +147,7 @@ func TestExit64Probe(t *testing.T) {
 	h := NewExit64Proxy(ctx, nil)
 	t.Cleanup(func() { _ = h.Stop() })
 
-	t.Run("probe_udp4_rewrites_to_udp6", func(t *testing.T) {
+	t.Run("probe_udp4_keeps_ipv4", func(t *testing.T) {
 		pc, err := h.Probe("udp4", "0.0.0.0:0")
 		if err != nil {
 			t.Fatalf("Probe(udp4, 0.0.0.0:0) failed: %v", err)
@@ -155,12 +155,12 @@ func TestExit64Probe(t *testing.T) {
 		t.Cleanup(func() { _ = pc.Close() })
 
 		ipp, err := netip.ParseAddrPort(pc.LocalAddr().String())
-		if err != nil || !ipp.IsValid() || !ipp.Addr().Is6() {
-			t.Fatalf("expected valid IPv6 bound addr, got %v (err=%v)", pc.LocalAddr(), err)
+		if err != nil || !ipp.IsValid() || !ipp.Addr().Is4() {
+			t.Fatalf("expected valid IPv4 bound addr, got %v (err=%v)", pc.LocalAddr(), err)
 		}
 	})
 
-	t.Run("probe_udp_rewrites_to_ipv6", func(t *testing.T) {
+	t.Run("probe_udp_keeps_ipv4", func(t *testing.T) {
 		pc, err := h.Probe("udp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("Probe(udp, 127.0.0.1:0) failed: %v", err)
@@ -168,8 +168,8 @@ func TestExit64Probe(t *testing.T) {
 		t.Cleanup(func() { _ = pc.Close() })
 
 		ipp, err := netip.ParseAddrPort(pc.LocalAddr().String())
-		if err != nil || !ipp.IsValid() || !ipp.Addr().Is6() {
-			t.Fatalf("expected valid IPv6 bound addr, got %v (err=%v)", pc.LocalAddr(), err)
+		if err != nil || !ipp.IsValid() || !ipp.Addr().Is4() {
+			t.Fatalf("expected valid IPv4 bound addr, got %v (err=%v)", pc.LocalAddr(), err)
 		}
 	})
 

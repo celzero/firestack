@@ -112,7 +112,9 @@ func (t *tcpNat) evictExpiredLocked(now time.Time) {
 }
 
 func (t *tcpNat) assoc(pid string, src, ext netip.AddrPort) {
-	if t == nil || len(pid) == 0 || !src.IsValid() || !ext.IsValid() || !sameFamily(src.Addr(), ext.Addr()) {
+	// Allow cross-family mappings (e.g., IPv4 src dialing IPv6 target);
+	// natLookup validates that ext matches the current target family.
+	if t == nil || len(pid) == 0 || !src.IsValid() || !ext.IsValid() {
 		return
 	}
 	t.Lock()

@@ -530,13 +530,29 @@ func TestTCPNatBoundedEviction(t *testing.T) {
 		}
 
 		nat := newTCPNatWithConfig(2, time.Minute, clk)
-		e6 := netip.MustParseAddrPort("[2001:db8::1]:2001")
 		nat.assoc("", s1, e1)
 		nat.assoc("p1", netip.AddrPort{}, e1)
 		nat.assoc("p1", s1, netip.AddrPort{})
-		nat.assoc("p1", s1, e6) // family mismatch
 		if nat.len() != 0 {
 			t.Fatalf("expected 0 entries for invalid inputs, got %d", nat.len())
+		}
+	})
+
+	t.Run("cross_family_mapping_allowed_and_checked_on_lookup", func(t *testing.T) {
+		nat := newTCPNatWithConfig(2, time.Minute, clk)
+		e6 := netip.MustParseAddrPort("[2001:db8::1]:2001")
+		nat.assoc("p1", s1, e6)
+		if got, ok := nat.lookup("p1", s1); !ok || got != e6 {
+			t.Fatalf("expected cross-family mapping %v -> %v, got %v (%t)", s1, e6, got, ok)
+		}
+		h := &tcpHandler{nat: nat}
+		dst4 := netip.MustParseAddrPort("93.184.216.34:443")
+		dst6 := netip.MustParseAddrPort("[2001:db8::2]:443")
+		if got := h.natLookup("p1", s1, dst4); got.IsValid() {
+			t.Fatalf("expected invalid natLookup for mismatched v4 target, got %v", got)
+		}
+		if got := h.natLookup("p1", s1, dst6); got != e6 {
+			t.Fatalf("expected natLookup to return %v for v6 target, got %v", e6, got)
 		}
 	})
 
