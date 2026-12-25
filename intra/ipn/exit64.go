@@ -110,27 +110,49 @@ func (h *exit64) dial(network, local, remote string) (protect.Conn, error) {
 	return c, err
 }
 
+// net4to6 maps explicit IPv4 network names to their IPv6 equivalents.
+func net4to6(network string) string {
+	switch network {
+	case "udp4":
+		return "udp6"
+	case "tcp4":
+		return "tcp6"
+	default:
+		return network
+	}
+}
+
+// local4to6 keeps IPv4 and v4-in-v6 local bind addresses in the caller's
+// family, and upgrades udp4/tcp4 to udp6/tcp6 only when the caller passed a
+// non-mapped IPv6 bind address so Go's net listeners do not reject it.
+func local4to6(network, local string) (net6, local64 string) {
+	ipp, err := netip.ParseAddrPort(local)
+	if err != nil || !ipp.IsValid() {
+		return network, ""
+	}
+	if ipp.Addr().Is4() {
+		return network, local
+	}
+	if !ipp.Addr().Is4In6() {
+		return net4to6(network), local
+	}
+	return network, local
+}
+
 // Announce implements Proxy.
 func (h *exit64) Announce(network, local string) (protect.PacketConn, error) {
 	if err := candial(&h.status); err != nil {
 		return nil, err
 	}
-	var local64 string
-	if ipp, _ := netip.ParseAddrPort(local); ipp.IsValid() {
-		if ipp.Addr().Is4() {
-			local64 = netip.AddrPortFrom(netip.IPv6Unspecified(), ipp.Port()).String()
-		} else {
-			local64 = local
-		}
-	}
+	net6, local64 := local4to6(network, local)
 	if len(local64) <= 0 {
 		return nil, errNoAuto464XLAT
 	}
 
-	c, err := dialers.ListenPacket(h.outbound, network, local64)
+	c, err := dialers.ListenPacket(h.outbound, net6, local64)
 	defer localDialStatus(&h.status, err)
 
-	logei(err)("proxy: exit64: announce(%s) via %s on %s; err? %v", network, local64, local, err)
+	logei(err)("proxy: exit64: announce(%s -> %s) via %s on %s; err? %v", network, net6, local64, local, err)
 	return c, err
 }
 
@@ -139,22 +161,15 @@ func (h *exit64) Accept(network, local string) (protect.Listener, error) {
 	if err := candial(&h.status); err != nil {
 		return nil, err
 	}
-	var local64 string
-	if ipp, _ := netip.ParseAddrPort(local); ipp.IsValid() {
-		if ipp.Addr().Is4() {
-			local64 = netip.AddrPortFrom(netip.IPv6Unspecified(), ipp.Port()).String()
-		} else {
-			local64 = local
-		}
-	}
+	net6, local64 := local4to6(network, local)
 	if len(local64) <= 0 {
 		return nil, errNoAuto464XLAT
 	}
 
-	l, err := dialers.Listen(h.outbound, network, local64)
+	l, err := dialers.Listen(h.outbound, net6, local64)
 	defer localDialStatus(&h.status, err)
 
-	logei(err)("proxy: exit64: accept(%s) via %s on %s; err? %v", network, local64, local, err)
+	logei(err)("proxy: exit64: accept(%s -> %s) via %s on %s; err? %v", network, net6, local64, local, err)
 	return l, err
 }
 
@@ -163,22 +178,17 @@ func (h *exit64) Probe(network, local string) (protect.PacketConn, error) {
 	if err := candial(&h.status); err != nil {
 		return nil, err
 	}
-	var local64 string
-	if ipp, _ := netip.ParseAddrPort(local); ipp.IsValid() {
-		if ipp.Addr().Is4() {
-			local64 = netip.AddrPortFrom(netip.IPv6Unspecified(), ipp.Port()).String()
-		} else {
-			local64 = local
-		}
-	}
-	if len(local64) <= 0 {
+	if ipp, err := netip.ParseAddrPort(local); err != nil || !ipp.IsValid() {
 		return nil, errNoAuto464XLAT
 	}
 
+	// Keep the caller's network/local family so ICMPv4 probe callers (e.g.
+	// IcmpReaches via core.Ping) receive an ICMPv4 socket rather than an
+	// untranslated ICMPv6 socket.
 	c, err := dialers.Probe(h.outbound, network, local)
 	defer localDialStatus(&h.status, err)
 
-	logei(err)("proxy: exit64: probe(%s) via %s on %s; err? %v", network, local64, local, err)
+	logei(err)("proxy: exit64: probe(%s) on %s; err? %v", network, local, err)
 	return c, err
 }
 

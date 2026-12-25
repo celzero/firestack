@@ -90,7 +90,15 @@ var (
 	// nor served from the dnsx caches.
 	CacheLocalIPAnswers = false
 
-	cgnat4 = netip.MustParsePrefix("100.64.0.0/10")
+	cgnat4     = netip.MustParsePrefix("100.64.0.0/10")
+	// AlgPrefix4 is the IPv4 CGNAT prefix (RFC 6598) used for ALG IPv4 synthesis.
+	AlgPrefix4 = cgnat4
+	// AlgPrefix6 is the IPv6 prefix (RFC 8215: 64:ff9b:1:da19:100::/80) used for ALG IPv6 synthesis.
+	AlgPrefix6 = netip.MustParsePrefix("64:ff9b:1:da19:100::/80")
+	// nat64WkpPrefix matches RFC 6052 well-known NAT64 prefix (64:ff9b::/96).
+	nat64WkpPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	// local464Prefix matches Firestack's Local464Resolver prefix (64:ff9b:1:fffe::/96).
+	local464Prefix = netip.MustParsePrefix("64:ff9b:1:fffe::/96")
 
 	errAlgNoTransport    = errors.New("no alg transport")
 	errAlgNotAvail       = errors.New("no valid alg ips")
@@ -135,6 +143,24 @@ func hasLocalIPAnswer(ans *dns.Msg) bool {
 	return false
 }
 
+// IsAlgIP reports whether ip falls within an ALG-synthesized prefix.
+// The IPv6 ALG prefix (64:ff9b:1:da19:100::/80) is matched unconditionally;
+// the IPv4 CGNAT prefix (100.64.0.0/10) is matched only when includeV4 is true
+// (i.e., when ALG translation is active, to avoid false positives on real CGNAT).
+func IsAlgIP(ip netip.Addr, includeV4 bool) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	u := ip.Unmap()
+	if !u.IsValid() {
+		return false
+	}
+	if u.Is6() {
+		return AlgPrefix6.Contains(u)
+	}
+	return includeV4 && AlgPrefix4.Contains(u)
+}
+
 // FirstCsvToken returns the first entry of a csv list, trimmed of spaces.
 // Used by OriginalAddr implementations.
 func FirstCsvToken(csv string) string {
@@ -162,6 +188,8 @@ type Gateway interface {
 	RDNSBL(maybeAlg netip.Addr) (blocklistcsv string)
 	// translate overwrites ip answers to alg ip & fixed ip answers
 	translate(tr, fix bool)
+	// Translating returns true if ALG IP translation is active.
+	Translating() bool
 	// splitTunnel sets per-app split tunneling on
 	splitTunnel()
 	// fixedTransport returns true if split tunneling is enforced via dnsx.Fixed
@@ -1131,6 +1159,10 @@ func (t *dnsgateway) translate(tr, fix bool) {
 	prevtr := t.mod.Swap(tr)
 	prevfix := t.fix.Swap(fix)
 	log.I("alg: translate? prevtr(%t) > nowtr(%t); prevfix(%t) > nowfix(%t)", prevtr, tr, prevfix, fix)
+}
+
+func (t *dnsgateway) Translating() bool {
+	return t.mod.Load()
 }
 
 func (t *dnsgateway) splitTunnel() {
@@ -2295,6 +2327,31 @@ func (t *dnsgateway) maybeUndoLocalNat64Locked(realips ...netip.Addr) (unnateds 
 	return copyUniq(unnateds)
 }
 
+// unmapNat64 extracts the embedded IPv4 address from an RFC 6052 well-known
+// (64:ff9b::/96) or Local464Resolver (64:ff9b:1:fffe::/96) NAT64 IPv6 address.
+func unmapNat64(ip netip.Addr) (netip.Addr, bool) {
+	ip = ip.Unmap()
+	if !ip.Is6() || (!nat64WkpPrefix.Contains(ip) && !local464Prefix.Contains(ip)) {
+		return netip.Addr{}, false
+	}
+	a16 := ip.As16()
+	v4 := netip.AddrFrom4([4]byte(a16[12:16]))
+	if !v4.IsValid() || v4.IsUnspecified() {
+		return netip.Addr{}, false
+	}
+	return v4, true
+}
+
+// isSyntheticOrNat64 reports whether ip falls within a NAT64 prefix
+// (RFC 6052 well-known or Local464Resolver) or an ALG-synthesized prefix
+// (IPv6 RFC 8215 always; IPv4 CGNAT only when includeV4 is true).
+func isSyntheticOrNat64(ip netip.Addr, includeV4 bool) bool {
+	if _, ok := unmapNat64(ip); ok {
+		return true
+	}
+	return IsAlgIP(ip, includeV4)
+}
+
 func (t *dnsgateway) ptrLocked(maybeAlg netip.Addr, uid, fid, tid string, useptr bool) (domains []string) {
 	alivedoms := true
 	hasnatdoms := false
@@ -2315,27 +2372,41 @@ func (t *dnsgateway) ptrLocked(maybeAlg netip.Addr, uid, fid, tid string, useptr
 		hasdoms = hasnatdoms
 	}
 	if useptr && !hasnatdoms {
-		if ansList, ok := t.ptr[unmapped]; ok {
-			// translate from realip only if not in mod mode
-			// for useptr, s/xalive/xall/
-			// multiple domains may share the same real IP; aggregate from all entries.
-			for _, ans := range ansList {
-				domains = append(domains, domainsFor(ans, tid, uid, unmapped, xalive /*prefer fresh mapping */)...)
-			}
-			hasdoms = len(domains) > 0
-			if !hasdoms {
+		lookupPtr := func(ip netip.Addr) {
+			if ansList, ok := t.ptr[ip]; ok {
+				// translate from realip only if not in mod mode
+				// for useptr, s/xalive/xall/
+				// multiple domains may share the same real IP; aggregate from all entries.
 				for _, ans := range ansList {
-					domains = append(domains, domainsFor(ans, tid, uid, unmapped, xall /*useptr == true */)...)
+					domains = append(domains, domainsFor(ans, tid, uid, ip, xalive /*prefer fresh mapping */)...)
 				}
-				alivedoms = false
+				hasdoms = len(domains) > 0
+				if !hasdoms {
+					for _, ans := range ansList {
+						domains = append(domains, domainsFor(ans, tid, uid, ip, xall /*useptr == true */)...)
+					}
+					alivedoms = false
+				} else {
+					alivedoms = true
+				}
+			}
+		}
+		lookupPtr(unmapped)
+		if len(domains) == 0 && unmapped.Is6() {
+			if v4, ok4 := unmapNat64(unmapped); ok4 {
+				lookupPtr(v4)
 			}
 		}
 		hasdoms = len(domains) > 0
 	}
-	if log.Debug || (!isfakedns && !hasdoms) {
-		// fake dns is never alg'd; avoid error logs, if so.
-		loged4(fid, !hasdoms && !isfakedns)("alg: ptr: in nat? (natdoms? %t / doms? %t) for %v[%s@%s] (fid: %s) => in ptr? (useptr? %t / gotalive? %t)? (%v)",
-			hasnatdoms, hasdoms, unmapped, tid, uid, fid, useptr, hasdoms && alivedoms, domains)
+	isSynth := isSyntheticOrNat64(unmapped, t.mod.Load())
+	// Preserve E/W logging as a regression canary only when a NAT64 or
+	// ALG-synthesized IP misses both nat and ptr; ordinary direct/literal
+	// public IPs and fake DNS only log at D when debug logging is enabled.
+	isErr := !hasdoms && !isfakedns && isSynth
+	if log.Debug || isErr {
+		loged4(fid, isErr)("alg: ptr: in nat? (natdoms? %t / doms? %t / synth? %t) for %v[%s@%s] (fid: %s) => in ptr? (useptr? %t / gotalive? %t)? (%v)",
+			hasnatdoms, hasdoms, isSynth, unmapped, tid, uid, fid, useptr, hasdoms && alivedoms, domains)
 	}
 	return copyUniq(domains)
 }

@@ -123,7 +123,7 @@ func newBaseHandler(pctx context.Context, proto string, r dnsx.Resolver, px ipn.
 // to is the local address, from is the remote address.
 func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 	blockmode := settings.BlockMode.Load()
-	fm = optionsBlock
+	fm = copyMark(optionsBlock)
 	// BlockModeNone returns false, BlockModeSink returns true
 	if blockmode == settings.BlockModeSink {
 		return // blocks everything
@@ -138,7 +138,7 @@ func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 	}, onInFlowTimeout)
 
 	if !ok || fm == nil {
-		fm = optionsBlock // fail-safe: block everything
+		fm = copyMark(optionsBlock) // fail-safe: block everything
 		log.E("com: %s: inFlow: timeout %v <= %v", h.proto, to, from)
 		return
 	}
@@ -149,12 +149,12 @@ func (h *baseHandler) onInflow(to, from netip.AddrPort) (fm *Mark) {
 // onFlow calls listener.Flow to determine egress rules and routes; thread-safe.
 func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidAlg bool, ips, doms string) {
 	blockmode := settings.BlockMode.Load()
-	fm = optionsBlock
+	fm = copyMark(optionsBlock)
 	// BlockModeNone returns false, BlockModeSink returns true
 	if blockmode == settings.BlockModeSink {
 		return // blocks
 	} else if blockmode == settings.BlockModeNone {
-		fm = optionsExit
+		fm = copyMark(optionsExit)
 	} // else: BlockModeFilter|BlockModeFilterProc
 
 	// Implicit: BlockModeFilter or BlockModeFilterProc
@@ -240,12 +240,36 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 		} // else: either no known transport or preflow failed
 
 		if !hasPre || !hasNewIPs {
-			log.E4(cid, "com: %s: onFlow: %s alg, preflow? %t, ips? %t for %s; pre: %v; block!",
-				h.proto, cid, hasPre, hasNewIPs, doms, pre)
+			act := "block!"
+			if fm.PIDCSV != ipn.Block {
+				act = "exit!"
+			}
+			log.E4(cid, "com: %s: onFlow: %s alg, preflow? %t, ips? %t for %s; pre: %v; %s",
+				h.proto, cid, hasPre, hasNewIPs, doms, pre, act)
 			// either optionsBase (BlockModeNone) or optionsBlock
-			return fm, undidAlg, "", ""
+			return fm, undidAlg, "", doms
 		} // else: if we've got target and/or old ips, dial them
 	} else {
+		if !undidAlg {
+			var gw dnsx.Gateway
+			if h.resolver != nil {
+				gw = h.resolver.Gateway()
+			}
+			algActive := gw != nil && gw.Translating()
+			// Only match the dedicated IPv6 ALG prefix here; uncached literal
+			// IPv4 CGNAT (100.64.0.0/10) destinations may be legitimate traffic
+			// even when ALG translation is active, so let them reach listener.Flow.
+			if dnsx.IsAlgIP(target.Addr(), false) {
+				act := "block!"
+				if fm.PIDCSV != ipn.Block {
+					act = "exit!"
+				}
+				log.W4(cid, "com: %s: onFlow: %s orphan alg ip %s (algActive? %t) for %s => %s; %s",
+					h.proto, cid, target.Addr(), algActive, src, dst, act)
+				// Respect BlockModeNone (fm == copyMark(optionsExit)) and avoid returning shared optionsBlock.
+				return fm, true, "", ""
+			}
+		}
 		if log.Debug {
 			log.D4(cid, "com: %s: onFlow: %s noalg? %t or hasips? %t for %s => %s; preuid %s",
 				h.proto, cid, !undidAlg, hasOldIPs, src, dst, preuid)
@@ -266,29 +290,33 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 
 	if fm == nil || !ok { // zeroListener returns nil
 		log.W4(cid, "com: %s: onFlow: %s empty res or on flow timeout %t; block!", h.proto, cid, ok)
-		fm = optionsBlock
-	} else if len(fm.PIDCSV) <= 0 {
-		fm.PIDCSV = ipn.Exit
-		if preuid == SELF_UID {
-			if loopback {
-				fm.PIDCSV = ipn.Base
-			} else if h.prox.AutoActive() {
-				fm.PIDCSV = ipn.Auto
+		fm = copyMark(optionsBlock)
+	} else {
+		if len(fm.PIDCSV) <= 0 {
+			fm = copyMark(fm)
+			fm.PIDCSV = ipn.Exit
+			if preuid == SELF_UID {
+				if loopback {
+					fm.PIDCSV = ipn.Base
+				} else if h.prox.AutoActive() {
+					fm.PIDCSV = ipn.Auto
+				}
 			}
+			log.E4(cid, "com: %s: onFlow: %s missing proxyid for preuid %s (%s => %s) from kt (alg: %v + %v); %s!",
+				h.proto, fm.CID, preuid, src, dst, ips, doms, fm.PIDCSV)
 		}
-		log.E4(cid, "com: %s: onFlow: %s missing proxyid for preuid %s (%s => %s) from kt (alg: %v + %v); %s!",
-			h.proto, fm.CID, preuid, src, dst, ips, doms, fm.PIDCSV)
-	}
-	// in loopback mode, user may have setup SELF_UID to be routed out via remote proxies.
-	// in other cases, routing Rethink via remote proxies is probably a bug.
-	if !loopback && preuid == SELF_UID && !ipn.IsAnyLocalProxy(strings.Split(fm.PIDCSV, ",")...) {
-		egress := ipn.Exit
-		if h.resolver.IsDnsAddrPort(target) {
-			egress = ipn.Base // see: udp.go:dnsOverride
+		// in loopback mode, user may have setup SELF_UID to be routed out via remote proxies.
+		// in other cases, routing Rethink via remote proxies is probably a bug.
+		if !loopback && preuid == SELF_UID && !ipn.IsAnyLocalProxy(strings.Split(fm.PIDCSV, ",")...) {
+			egress := ipn.Exit
+			if h.resolver.IsDnsAddrPort(target) {
+				egress = ipn.Base // see: udp.go:dnsOverride
+			}
+			log.W4(cid, "com: %s: onFlow: %s preflow: preuid %s (%s => %s) is rethink (loopback? %t)! override %s to %s!",
+				h.proto, fm.CID, preuid, src, dst, loopback, fm.PIDCSV, egress)
+			fm = copyMark(fm)
+			fm.PIDCSV = egress
 		}
-		log.W4(cid, "com: %s: onFlow: %s preflow: preuid %s (%s => %s) is rethink (loopback? %t)! override %s to %s!",
-			h.proto, fm.CID, preuid, src, dst, loopback, fm.PIDCSV, egress)
-		fm.PIDCSV = egress
 	}
 
 	return
@@ -597,101 +625,178 @@ func download(id string, local, remote net.Conn) (n int64, err error) {
 
 // oneRealIPPort returns the first valid AddrPort from realips, or origipp if none are valid.
 func (h *baseHandler) oneRealIPPort(realips []netip.Addr, origipp netip.AddrPort, maybeIncludeOrig bool) netip.AddrPort {
-	if len(realips) <= 0 {
-		return origipp
-	}
 	if first := makeIPPorts(h.resolver, realips, origipp, maybeIncludeOrig, 1); len(first) > 0 {
 		return first[0]
 	}
 	return origipp
 }
 
-func makeAnyAddrPort(origipp netip.AddrPort) netip.AddrPort {
-	if !origipp.IsValid() {
-		return origipp
+// makeAnyAddrPort returns an unspecified AddrPort with dst's IP family and src's port,
+// ensuring DialBind port-forwarding stays family-aligned across 4to6/6to4 translations.
+func makeAnyAddrPort(src, dst netip.AddrPort) netip.AddrPort {
+	if !src.IsValid() || !dst.IsValid() {
+		return netip.AddrPort{}
 	}
-	if origipp.Addr().Is4() {
-		return netip.AddrPortFrom(anyaddr4, origipp.Port())
+	if dst.Addr().Unmap().Is4() {
+		return netip.AddrPortFrom(anyaddr4, src.Port())
 	}
-	return netip.AddrPortFrom(anyaddr6, origipp.Port())
+	return netip.AddrPortFrom(anyaddr6, src.Port())
 }
 
 // makeIPPorts returns a slice of valid, non-zero at most cap AddrPorts.
-// The first element may be origipp AddrPort, if realips is empty or contains only unspecified IPs.
-// or maybeIncludeOrig is true and origipp's IP family is included in dialer's current config.
-// It may add DNS64 prefix of the local network to IPv4 addresses.
+// The first element may be origipp AddrPort, if realips is empty or contains only unspecified IPs,
+// or maybeIncludeOrig is true and origipp's IP family (or its X46 translation) is included in dialer's current config.
+// It may add DNS64 prefix of the local network to IPv4 addresses while preserving raw IPv4 fallbacks.
 func makeIPPorts(r dnsx.Resolver, ips []netip.Addr, origipp netip.AddrPort, maybeIncludeOrig bool, cap int) []netip.AddrPort {
-	// client sets force46 is true if the dialers report v4 but the underlying network is v6
-	force46 := settings.PtMode.Load() == settings.PtModeForce || settings.PtMode.Load() == settings.PtModeForce46
+	ptmode := settings.PtMode.Load()
+	cantranslate := ptmode != settings.PtModeNone && !core.IsNil(r)
+	// client sets force46 if the dialers report v4 but the underlying network is v6
+	force46 := cantranslate && (ptmode == settings.PtModeForce || ptmode == settings.PtModeForce46)
 	use4 := dialers.Use4()
 	use6 := dialers.Use6()
 	only6 := !use4 && use6
-	orig4 := origipp.Addr().Is4()
-	orig6 := origipp.Addr().Is6()
+	want46 := cantranslate && (only6 || force46)
 
-	if use4 && use6 {
-		// happy-eyeballs from clients should take care of dialing both
-		// families when both v4 and v6 routes are available.
-		use4 = orig4
-		use6 = orig6
-	}
-
-	if cap <= 0 || cap > len(ips) {
-		cap = len(ips)
-	}
-
-	origip := origipp.Addr()
+	origip := origipp.Addr().Unmap()
 	origport := origipp.Port()
+	orig4 := origip.Is4()
+	orig6 := origip.Is6()
+	origippUnmapped := origipp
+	if origip.IsValid() {
+		origippUnmapped = netip.AddrPortFrom(origip, origport)
+	}
+
+	pref4, pref6 := use4, use6
+	if use4 && use6 && origip.IsValid() {
+		// happy-eyeballs from clients should take care of dialing both
+		// families when both v4 and v6 routes are available; prefer origipp's family first.
+		pref4 = orig4
+		pref6 = orig6
+	}
 
 	var origipp46 netip.AddrPort
-	if v := origipp.Addr(); v.Is4() {
-		if v6 := r.X46(dnsx.System, v); ipok(v6) {
+	if want46 && orig4 && ipok(origip) {
+		if v6 := r.X46(dnsx.System, origip); ipok(v6) {
 			origipp46 = netip.AddrPortFrom(v6, origport)
 		}
 	}
 
-	useOrig46 := orig4 && (only6 || force46) && ipok(origipp46.Addr())
-	willIncludeOrig := maybeIncludeOrig && ((use4 && orig4) || (use6 && orig6))
-	out := make([]netip.AddrPort, 0, cap)
-	// override alg-ip with the first real-ip
-	for _, v := range ips { // may contain unspecifed ips
-		if len(out) >= cap {
-			break
-		}
-		if v == origip && willIncludeOrig {
-			// skip duplicate of origipp which will be included later
+	useOrig46 := want46 && orig4 && ipok(origipp46.Addr())
+	willIncludeOrig := maybeIncludeOrig && ipok(origip) && ((pref4 && orig4) || (pref6 && orig6) || useOrig46)
+
+	var primary, secondary []netip.AddrPort
+	// override alg-ip with the real-ips, keeping preferred family ahead of fail-safe/translated fallbacks
+	for _, v := range ips { // may contain unspecified ips
+		v = v.Unmap()
+		if !ipok(v) {
 			continue
 		}
-		if ipok(v) {
-			if v.Is4() && (only6 || force46) {
+		if v == origip && willIncludeOrig {
+			// skip duplicate of origipp which will be included separately
+			continue
+		}
+		if v.Is4() {
+			if want46 {
 				if v6 := r.X46(dnsx.System, v); ipok(v6) {
-					v = v6
+					ap6 := netip.AddrPortFrom(v6, origport)
+					if force46 {
+						primary = append(primary, ap6)
+					} else {
+						secondary = append(secondary, ap6)
+					}
 				}
 			}
-			out = append(out, netip.AddrPortFrom(v, origport))
-		} // else: discard ip
+			ap4 := netip.AddrPortFrom(v, origport)
+			if pref4 && !force46 {
+				primary = append(primary, ap4)
+			} else {
+				secondary = append(secondary, ap4)
+			}
+		} else {
+			ap6 := netip.AddrPortFrom(v, origport)
+			if pref6 {
+				primary = append(primary, ap6)
+			} else {
+				secondary = append(secondary, ap6)
+			}
+		}
 	}
 
 	if log.Verbose {
-		log.V("com: makeIPPorts(v4? %t, v6? %t, 46? %t) for %v [orig46? %t %v]; tot: %d; in: %v, out: %v",
-			use4, use6, force46, origipp, useOrig46, origipp46, len(ips), ips, out)
+		log.V("com: makeIPPorts(v4? %t, v6? %t, pref4? %t, pref6? %t, 46? %t) for %v [orig46? %t %v]; tot: %d; in: %v, prim: %v, sec: %v",
+			use4, use6, pref4, pref6, force46, origippUnmapped, useOrig46, origipp46, len(ips), ips, primary, secondary)
 	}
-	if len(out) > 0 {
-		s := core.ShuffleInPlace(out)
-		if willIncludeOrig {
-			if useOrig46 {
-				s = append([]netip.AddrPort{origipp46, origipp}, s...)
-			} else {
-				s = append([]netip.AddrPort{origipp}, s...)
+
+	if len(primary) > 1 {
+		primary = core.ShuffleInPlace(primary)
+	}
+	if len(secondary) > 1 {
+		if want46 {
+			// keep X46 IPv6 translations ahead of raw IPv4 fallbacks
+			var sec6, sec4 []netip.AddrPort
+			for _, ap := range secondary {
+				if ap.Addr().Is6() {
+					sec6 = append(sec6, ap)
+				} else {
+					sec4 = append(sec4, ap)
+				}
 			}
+			if len(sec6) > 1 {
+				sec6 = core.ShuffleInPlace(sec6)
+			}
+			if len(sec4) > 1 {
+				sec4 = core.ShuffleInPlace(sec4)
+			}
+			secondary = append(sec6, sec4...)
+		} else {
+			secondary = core.ShuffleInPlace(secondary)
 		}
-		return s
+	}
+
+	out := make([]netip.AddrPort, 0, len(primary)+len(secondary)+2)
+	seen := make(map[netip.AddrPort]struct{}, len(primary)+len(secondary)+2)
+	addUnique := func(ap netip.AddrPort) {
+		if !ap.IsValid() {
+			return
+		}
+		if _, dup := seen[ap]; dup {
+			return
+		}
+		seen[ap] = struct{}{}
+		out = append(out, ap)
+	}
+
+	if willIncludeOrig {
+		if useOrig46 {
+			addUnique(origipp46)
+		} else {
+			addUnique(origippUnmapped)
+		}
+	}
+	for _, ap := range primary {
+		addUnique(ap)
+	}
+	if willIncludeOrig && useOrig46 {
+		addUnique(origippUnmapped)
+	}
+	for _, ap := range secondary {
+		addUnique(ap)
+	}
+
+	if len(out) > 0 {
+		if cap > 0 && len(out) > cap {
+			return out[:cap]
+		}
+		return out
 	}
 
 	if useOrig46 {
-		return []netip.AddrPort{origipp46, origipp}
+		if cap == 1 {
+			return []netip.AddrPort{origipp46}
+		}
+		return []netip.AddrPort{origipp46, origippUnmapped}
 	}
-	return []netip.AddrPort{origipp}
+	return []netip.AddrPort{origippUnmapped}
 }
 
 func ipok(v netip.Addr) bool {
@@ -778,6 +883,7 @@ func filterFamilyForDialing(r dnsx.Resolver, ipcsv string) (included []netip.Add
 			invalids++
 			continue
 		}
+		ip = ip.Unmap()
 		if use4 && ip.Is4() {
 			filtered = append(filtered, ip)
 			has4 = true
@@ -790,14 +896,15 @@ func filterFamilyForDialing(r dnsx.Resolver, ipcsv string) (included []netip.Add
 			unfiltered = append(unfiltered, ip)
 		}
 	}
-	translated := true
+	translated := false
 	cantranslate := settings.PtMode.Load() != settings.PtModeNone
-	if cantranslate && len(filtered) <= 0 && len(unfiltered) > 0 && !has6 {
+	if cantranslate && !core.IsNil(r) && use6 && len(filtered) <= 0 && len(unfiltered) > 0 && !has6 {
 		// apply current dns64 prefix since there's no other v6 to dial
-		for _, ip := range ips {
+		for _, ip := range unfiltered {
 			if ip.Is4() {
 				if v6 := r.X46(dnsx.System, ip); ipok(v6) {
-					unfiltered = append(unfiltered, v6)
+					filtered = append(filtered, v6)
+					has6 = true
 					translated = true
 				}
 			}
@@ -845,18 +952,36 @@ func (h *baseHandler) judge(decision *Mark, aux ...string) (cid, uid, fid string
 	return
 }
 
+// copyMark returns a shallow copy of m so package-level sentinels
+// (optionsBlock, optionsExit) and caller-owned Marks are never mutated in place.
+func copyMark(m *Mark) *Mark {
+	if m == nil {
+		return &Mark{PIDCSV: ipn.Block}
+	}
+	cp := *m
+	return &cp
+}
+
 // maybeReplaceDest replaces the target AddrPort with the IP in res, if res.IP is set and valid.
-func (h *baseHandler) maybeReplaceDest(res *Mark, target *netip.AddrPort) {
-	if len(res.IP) <= 0 {
-		return
-	} else if resip, err := netip.ParseAddr(res.IP); resip.IsValid() && err == nil {
+func (h *baseHandler) maybeReplaceDest(res *Mark, target *netip.AddrPort) bool {
+	if res == nil || len(res.IP) <= 0 || target == nil {
+		return false
+	}
+	if resip, err := netip.ParseAddr(res.IP); err == nil {
+		// Unmap before ipok so IPv4-mapped unspecified (::ffff:0.0.0.0) is rejected.
+		resip = resip.Unmap()
+		if !ipok(resip) {
+			return false
+		}
 		// if res.IP is set, then use it as the target
 		if log.Debug {
 			log.D4(res.CID, "%s: proxy: %s %s target instead of %s",
 				h.proto, res.CID, resip, target)
 		}
 		*target = netip.AddrPortFrom(resip, target.Port())
+		return true
 	}
+	return false
 }
 
 func (h *baseHandler) flowing(smm *FlowSummary) {
@@ -911,7 +1036,7 @@ func looptrackerKey(smm *FlowSummary) string {
 }
 
 func extendc(c net.Conn, r time.Duration, w time.Duration) {
-	if c != nil {
+	if c != nil && core.IsNotNil(c) {
 		if r == w {
 			extend(c, r)
 		} else {
@@ -923,7 +1048,7 @@ func extendc(c net.Conn, r time.Duration, w time.Duration) {
 
 func extend(c core.MinConn, t time.Duration) {
 	if c != nil && core.IsNotNil(c) {
-		if t.Milliseconds() <= 0 {
+		if t <= 0 {
 			_ = c.SetDeadline(time.Time{})
 		} else {
 			_ = c.SetDeadline(time.Now().Add(t))
@@ -933,8 +1058,8 @@ func extend(c core.MinConn, t time.Duration) {
 
 func extendr(c core.MinConn, t time.Duration) {
 	if c != nil && core.IsNotNil(c) {
-		if t.Milliseconds() <= 0 {
-			_ = c.SetDeadline(time.Time{})
+		if t <= 0 {
+			_ = c.SetReadDeadline(time.Time{})
 		} else {
 			_ = c.SetReadDeadline(time.Now().Add(t))
 		}
@@ -943,8 +1068,8 @@ func extendr(c core.MinConn, t time.Duration) {
 
 func extendw(c core.MinConn, t time.Duration) {
 	if c != nil && core.IsNotNil(c) {
-		if t.Milliseconds() <= 0 {
-			_ = c.SetDeadline(time.Time{})
+		if t <= 0 {
+			_ = c.SetWriteDeadline(time.Time{})
 		} else {
 			_ = c.SetWriteDeadline(time.Now().Add(t))
 		}

@@ -26,6 +26,7 @@
 package intra
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"net"
@@ -48,29 +49,107 @@ type tcpHandler struct {
 	nat *tcpNat
 }
 
-// TODO: replace with ExpMap
+const (
+	defaultTCPNatCap = 4096
+	defaultTCPNatTTL = 5 * time.Minute
+)
+
+type tcpNatKey struct {
+	pid string
+	src netip.AddrPort
+}
+
+type tcpNatEntry struct {
+	key    tcpNatKey
+	ext    netip.AddrPort
+	expiry time.Time
+}
+
+// tcpNat is a capacity-bounded, TTL-expiring LRU table mapping (proxyID, src) -> ext.
 type tcpNat struct {
 	sync.Mutex
-	m map[string]map[netip.AddrPort]netip.AddrPort // proxyID => src => ext
+	cap int
+	ttl time.Duration
+	now func() time.Time
+	m   map[tcpNatKey]*list.Element
+	lru *list.List // front = MRU, back = LRU (monotonically ordered by expiry)
 }
 
 func newTCPNat() *tcpNat {
-	return &tcpNat{m: make(map[string]map[netip.AddrPort]netip.AddrPort)}
+	return newTCPNatWithConfig(defaultTCPNatCap, defaultTCPNatTTL, time.Now)
+}
+
+func newTCPNatWithConfig(cap int, ttl time.Duration, now func() time.Time) *tcpNat {
+	if cap <= 0 {
+		cap = defaultTCPNatCap
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &tcpNat{
+		cap: cap,
+		ttl: ttl,
+		now: now,
+		m:   make(map[tcpNatKey]*list.Element),
+		lru: list.New(),
+	}
+}
+
+func (t *tcpNat) evictExpiredLocked(now time.Time) {
+	if t.ttl <= 0 {
+		return
+	}
+	for el := t.lru.Back(); el != nil; {
+		prev := el.Prev()
+		entry := el.Value.(*tcpNatEntry)
+		if entry.expiry.IsZero() || !now.After(entry.expiry) {
+			break
+		}
+		delete(t.m, entry.key)
+		t.lru.Remove(el)
+		el = prev
+	}
 }
 
 func (t *tcpNat) assoc(pid string, src, ext netip.AddrPort) {
-	if t == nil || len(pid) == 0 || !sameFamily(src.Addr(), ext.Addr()) {
+	// Allow cross-family mappings (e.g., IPv4 src dialing IPv6 target);
+	// natLookup validates that ext matches the current target family.
+	if t == nil || len(pid) == 0 || !src.IsValid() || !ext.IsValid() {
 		return
 	}
 	t.Lock()
 	defer t.Unlock()
 
-	m := t.m[pid]
-	if m == nil {
-		m = make(map[netip.AddrPort]netip.AddrPort)
-		t.m[pid] = m
+	now := t.now()
+	key := tcpNatKey{pid: pid, src: src}
+	var expiry time.Time
+	if t.ttl > 0 {
+		expiry = now.Add(t.ttl)
 	}
-	m[src] = ext
+	if el, ok := t.m[key]; ok {
+		entry := el.Value.(*tcpNatEntry)
+		entry.ext = ext
+		entry.expiry = expiry
+		t.lru.MoveToFront(el)
+		return
+	}
+
+	t.evictExpiredLocked(now)
+	for t.lru.Len() >= t.cap {
+		back := t.lru.Back()
+		if back == nil {
+			break
+		}
+		entry := back.Value.(*tcpNatEntry)
+		delete(t.m, entry.key)
+		t.lru.Remove(back)
+	}
+	el := t.lru.PushFront(&tcpNatEntry{
+		key:    key,
+		ext:    ext,
+		expiry: expiry,
+	})
+	t.m[key] = el
 }
 
 func (t *tcpNat) lookup(pid string, src netip.AddrPort) (zz netip.AddrPort, ok bool) {
@@ -80,12 +159,42 @@ func (t *tcpNat) lookup(pid string, src netip.AddrPort) (zz netip.AddrPort, ok b
 	t.Lock()
 	defer t.Unlock()
 
-	if m := t.m[pid]; m != nil {
-		if ext, ok := m[src]; ok {
-			return ext, true
-		}
+	el, found := t.m[tcpNatKey{pid: pid, src: src}]
+	if !found {
+		return
 	}
-	return
+	entry := el.Value.(*tcpNatEntry)
+	now := t.now()
+	if t.ttl > 0 && !entry.expiry.IsZero() && now.After(entry.expiry) {
+		delete(t.m, entry.key)
+		t.lru.Remove(el)
+		return
+	}
+	if t.ttl > 0 {
+		entry.expiry = now.Add(t.ttl)
+	}
+	t.lru.MoveToFront(el)
+	return entry.ext, true
+}
+
+func (t *tcpNat) reset() {
+	if t == nil {
+		return
+	}
+	t.Lock()
+	clear(t.m)
+	t.lru.Init()
+	t.Unlock()
+}
+
+func (t *tcpNat) len() int {
+	if t == nil {
+		return 0
+	}
+	t.Lock()
+	n := len(t.m)
+	t.Unlock()
+	return n
 }
 
 type ioinfo struct {
@@ -126,16 +235,23 @@ func NewTCPHandler(pctx context.Context, resolver dnsx.Resolver, prox ipn.ProxyP
 // survive into a new stack after a restart.
 func (h *tcpHandler) Reset() {
 	h.baseHandler.Reset()
-	if h.nat != nil {
-		h.nat.Lock()
-		clear(h.nat.m)
-		h.nat.Unlock()
-	}
+	h.nat.reset()
 }
 
 // Error implements netstack.GTCPConnHandler.
 // It must be called from a goroutine.
 func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, err error) {
+	h.handleError(gconn, src, dst, err)
+}
+
+func (h *tcpHandler) handleError(gconn core.MinConn, src, dst netip.AddrPort, err error) {
+	stalling := false
+	defer func() {
+		if !stalling {
+			clos(gconn)
+		}
+	}()
+
 	err = log.EE("tcp: error: %s => %s; err %v", src, dst, err)
 	if !src.IsValid() || !dst.IsValid() {
 		return
@@ -155,6 +271,7 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 		} else {
 			err = core.JoinErr(errTcpFirewalled, err)
 		}
+		stalling = true
 		core.Go("tcp.stall."+fid, func() {
 			defer clos(gconn)
 			defer h.queueSummary(smm.done(err))
@@ -168,7 +285,21 @@ func (h *tcpHandler) Error(gconn *netstack.GTCPConn, src, dst netip.AddrPort, er
 	h.queueSummary(smm.done(err))
 }
 
+type establishConn interface {
+	net.Conn
+	Establish() (bool, error)
+}
+
 func (h *tcpHandler) ReverseProxy(gconn *netstack.GTCPConn, in net.Conn, to, from netip.AddrPort) (open bool) {
+	return h.reverseProxy(gconn, in, to, from)
+}
+
+func (h *tcpHandler) reverseProxy(gconn establishConn, in net.Conn, to, from netip.AddrPort) (open bool) {
+	if core.IsNil(gconn) {
+		clos(in)
+		return false
+	}
+
 	fm := h.onInflow(to, from)
 	cid, uid, _, pids := h.judge(fm)
 	smm := tcpSummary(cid, uid, to.Addr(), from.Addr())
@@ -188,6 +319,7 @@ func (h *tcpHandler) ReverseProxy(gconn *netstack.GTCPConn, in net.Conn, to, fro
 	if open, err := gconn.Establish(); !open {
 		err = log.EE4(cid, "tcp: %s [%s]: reverse: gconn.Est, err %v; %s => %s for %s",
 			cid, uid, err, to, from, uid)
+		clos(gconn, in)
 		h.queueSummary(smm.done(err))
 		return false
 	}
@@ -264,11 +396,13 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 	// nat-ed ips just fine, and so, use target as-is instead of ipx4
 	res, undidAlg, realips, domains := h.onFlow(src, target)
 
-	h.maybeReplaceDest(res, &target)
+	if h.maybeReplaceDest(res, &target) {
+		realips = target.Addr().String()
+		undidAlg = false
+	}
 	// ref udp.go:Connect fn
 	targetIsLocalNat64 := h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
 
-	// TODO: use res.IP only if set
 	filtered, excluded, fallingback := h.filterFamilyForDialingWithFailSafe(realips)
 	actualTargets := makeIPPorts(h.resolver, filtered, target, !undidAlg && !targetIsLocalNat64, 0)
 	cid, uid, fid, pids := h.judge(res, domains, target.String())
@@ -304,17 +438,13 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		return deny
 	}
 
-	is6 := target.Addr().Is6() || src.Addr().Is6()
-	happyeyeballs := settings.HappyEyeballs.Load()
-	delayForHappyEyeballs := happyeyeballs && is6
+	happyeyeballs := settings.HappyEyeballs()
 
 	if isAnyBasePid(pids) && h.isDNS(target) { // see udp.go:Connect
 		synack, synackerr := h.handshakeIfNeededOrClose(gconn, smm)
 		if !synack {
-			// if IPv6, stall a bit more so apps doing HappyEyeballs will try IPv4
-			if delayForHappyEyeballs {
-				time.Sleep(400 * time.Millisecond)
-			}
+			// With HappyEyeballs enabled, clos(gconn) immediately sends RST on the
+			// unestablished SYN so apps (RFC 8305) fall back to IPv4 without stalling.
 			clos(gconn)
 			h.queueSummary(smm.done(synackerr))
 			return deny
@@ -370,7 +500,8 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 			continue
 		}
 
-		if cont, err = h.handle(px, gconn, src, dstipp, delayForHappyEyeballs, smm); err == nil {
+		errOnNoRoute := happyeyeballs && dstipp.Addr().Unmap().Is6()
+		if cont, err = h.handle(px, gconn, src, dstipp, errOnNoRoute, smm); err == nil {
 			return allow // smm instead queued by handle() => forward()
 		} else {
 			end := time.Since(smm.start)
@@ -382,10 +513,8 @@ func (h *tcpHandler) Proxy(gconn *netstack.GTCPConn, src, target netip.AddrPort)
 		}
 	}
 
-	// if IPv6, stall a bit more so apps doing HappyEyeballs will try IPv4
-	if delayForHappyEyeballs {
-		time.Sleep(400 * time.Millisecond)
-	}
+	// With HappyEyeballs enabled, clos(gconn) immediately sends RST on the
+	// unestablished SYN so apps (RFC 8305) fall back to IPv4 without stalling.
 	h.queueSummary(smm.done(err))
 	clos(gconn) // denied
 	return deny
@@ -414,7 +543,7 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 		bindAddr = h.natLookup(pid, src, target)
 	}
 	if !bindAddr.IsValid() && canportfwd { // port forwarding overriden by eim
-		bindAddr = makeAnyAddrPort(src)
+		bindAddr = makeAnyAddrPort(src, target)
 	}
 
 	var pc protect.Conn
@@ -480,14 +609,13 @@ func (h *tcpHandler) handle(px ipn.Proxy, gconn *netstack.GTCPConn, src, target 
 	h.loopAssoc(smm)
 
 	dstlocal := dst.LocalAddr()
+	if eim {
+		h.natAssoc(smm.PID, src, dstlocal)
+	}
 	core.Go("tcp.forward."+smm.ID, func() {
 		defer h.loopUnassoc(smm)
 		h.flowing(smm)
 		h.forward(gconn, rwext{dst, tcptimeout}, smm) // src always *gonet.TCPConn
-		// TODO: assoc if forward was successful
-		if eim {
-			h.natAssoc(smm.PID, src, dstlocal)
-		}
 	})
 
 	log.I4(smm.ID, "tcp: %s dialed %s proxy(%s) %s => %v (bind? %t / bindaddr? %s) for %s; rtt? %s",

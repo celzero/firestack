@@ -426,3 +426,195 @@ func TestCsv2NetipIgnoresInvalid(t *testing.T) {
 		t.Fatalf("expected 2 valid ips, got %v", out)
 	}
 }
+
+func TestIsAlgIP(t *testing.T) {
+	minted6 := gen6Locked("example.com"+key6+"0", 0)
+	minted4 := gen4Locked("example.com"+key4+"0", 0)
+	v4MappedAlg := netip.AddrFrom16(minted4.As16())
+
+	cases := []struct {
+		name      string
+		ip        netip.Addr
+		includeV4 bool
+		want      bool
+	}{
+		{"invalid_addr", netip.Addr{}, true, false},
+		{"minted_alg_v6_active", minted6, true, true},
+		{"minted_alg_v6_paused", minted6, false, true},
+		{"prefix6_base_paused", mustAddr("64:ff9b:1:da19:100::1"), false, true},
+		{"prefix6_neighbor_outside", mustAddr("64:ff9b:1:da19:101::1"), true, false},
+		{"minted_alg_v4_active", minted4, true, true},
+		{"minted_alg_v4_paused", minted4, false, false},
+		{"cgnat_edge_low_active", mustAddr("100.64.0.1"), true, true},
+		{"cgnat_edge_high_active", mustAddr("100.127.255.254"), true, true},
+		{"cgnat_outside_active", mustAddr("100.128.0.1"), true, false},
+		{"v4mapped_alg_v4_active", v4MappedAlg, true, true},
+		{"v4mapped_alg_v4_paused", v4MappedAlg, false, false},
+		{"public_v4", mustAddr("1.1.1.1"), true, false},
+		{"public_v6", mustAddr("2606:4700:4700::1111"), true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAlgIP(tc.ip, tc.includeV4); got != tc.want {
+				t.Errorf("IsAlgIP(%s, %t) = %t, want %t", tc.ip, tc.includeV4, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGatewayTranslating(t *testing.T) {
+	g := newTestGateway()
+	if g.Translating() {
+		t.Fatalf("newTestGateway should start with Translating() == false")
+	}
+	g.translate(true, false)
+	if !g.Translating() {
+		t.Fatalf("Translating() should be true after translate(true, false)")
+	}
+	g.translate(false, false)
+	if g.Translating() {
+		t.Fatalf("Translating() should be false after translate(false, false)")
+	}
+}
+type mockRdnsForAlg struct {
+	RdnsResolver
+}
+
+func (m *mockRdnsForAlg) IsDnsAddr(ip netip.Addr) bool {
+	return false
+}
+
+func TestPtrLockedNat64Fallback(t *testing.T) {
+	v4 := mustAddr("74.125.0.37")
+	wkp6 := mustAddr("64:ff9b::4a7d:25")
+	local464 := mustAddr("64:ff9b:1:fffe::4a7d:25")
+	unspecWkp6 := mustAddr("64:ff9b::")
+	regular6 := mustAddr("2001:4860:4860::8888")
+	uid := "10208"
+	tid := "t1"
+	fid := "f1"
+
+	makePtrGateway := func(domain string, ttl time.Time) *dnsgateway {
+		g := NewDNSGateway(context.Background(), nil, &mockRdnsForAlg{}, nil)
+		g.Lock()
+		g.ptr[v4] = []*baseans{
+			{
+				domains: NewXdomains(tid, uid, []string{domain}, ttl),
+				ttl:     ttl,
+			},
+		}
+		// Seed adversarial entries for embedded-zero / regular-v6 suffix IPs
+		// to verify unmapNat64 rejects them rather than missing from t.ptr.
+		g.ptr[mustAddr("0.0.0.0")] = []*baseans{
+			{
+				domains: NewXdomains(tid, uid, []string{"unspec.example.com"}, time.Now().Add(time.Minute)),
+				ttl:     time.Now().Add(time.Minute),
+			},
+		}
+		g.ptr[mustAddr("0.0.136.136")] = []*baseans{
+			{
+				domains: NewXdomains(tid, uid, []string{"regular6-suffix.example.com"}, time.Now().Add(time.Minute)),
+				ttl:     time.Now().Add(time.Minute),
+			},
+		}
+		g.Unlock()
+		return g
+	}
+
+	assertDomains := func(t *testing.T, got []string, want ...string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("got domains %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("got[%d] = %q, want %q", i, got[i], want[i])
+			}
+		}
+	}
+
+	t.Run("fresh_wkp_nat64", func(t *testing.T) {
+		g := makePtrGateway("fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(wkp6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "fresh.example.com")
+	})
+
+	t.Run("expired_wkp_nat64", func(t *testing.T) {
+		g := makePtrGateway("expired.example.com", time.Now().Add(-time.Minute))
+		g.RLock()
+		got := g.ptrLocked(wkp6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "expired.example.com")
+	})
+
+	t.Run("fresh_local464", func(t *testing.T) {
+		g := makePtrGateway("local464-fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(local464, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "local464-fresh.example.com")
+	})
+
+	t.Run("expired_local464", func(t *testing.T) {
+		g := makePtrGateway("local464-expired.example.com", time.Now().Add(-time.Minute))
+		g.RLock()
+		got := g.ptrLocked(local464, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got, "local464-expired.example.com")
+	})
+
+	t.Run("unspecified_embedded_v4_no_match", func(t *testing.T) {
+		g := makePtrGateway("fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(unspecWkp6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got)
+	})
+
+	t.Run("regular_v6_no_fallback", func(t *testing.T) {
+		g := makePtrGateway("fresh.example.com", time.Now().Add(time.Minute))
+		g.RLock()
+		got := g.ptrLocked(regular6, uid, fid, tid, true)
+		g.RUnlock()
+		assertDomains(t, got)
+	})
+}
+
+func TestIsSyntheticOrNat64(t *testing.T) {
+	cases := []struct {
+		name      string
+		ip        string
+		includeV4 bool
+		want      bool
+	}{
+		{"wkp_nat64", "64:ff9b::4a7d:25", false, true},
+		{"local464", "64:ff9b:1:fffe::4a7d:25", false, true},
+		{"alg_v6", "64:ff9b:1:da19:100::1", false, true},
+		{"alg_v4_mod_on", "100.64.0.2", true, true},
+		{"cgnat_v4_mod_off", "100.64.0.2", false, false},
+		{"unspec_nat64", "64:ff9b::", true, false},
+		{"public_v6", "2001:4860:4860::8888", true, false},
+		{"public_v4", "8.8.8.8", true, false},
+		{"public_v4_mapped_v6", "::ffff:8.8.8.8", true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSyntheticOrNat64(mustAddr(tc.ip), tc.includeV4); got != tc.want {
+				t.Errorf("isSyntheticOrNat64(%s, %t) = %t, want %t", tc.ip, tc.includeV4, got, tc.want)
+			}
+		})
+	}
+
+	// Verify literal public IP miss returns empty domains cleanly.
+	g := NewDNSGateway(context.Background(), nil, &mockRdnsForAlg{}, nil)
+	g.RLock()
+	got := g.ptrLocked(mustAddr("2001:4860:4860::8888"), "10208", "f1", "t1", true)
+	g.RUnlock()
+	if len(got) != 0 {
+		t.Fatalf("expected no domains for unmapped literal public IP, got %v", got)
+	}
+}
