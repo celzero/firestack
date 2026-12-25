@@ -122,16 +122,16 @@ func net4to6(network string) string {
 	}
 }
 
-// local4to6 rewrites IPv4 local bind addresses to [::]:port and upgrades
-// udp4/tcp4 networks to udp6/tcp6 so Go's net listeners do not reject the
-// rewritten IPv6 bind address.
+// local4to6 keeps IPv4 and v4-in-v6 local bind addresses in the caller's
+// family, and upgrades udp4/tcp4 to udp6/tcp6 only when the caller passed a
+// non-mapped IPv6 bind address so Go's net listeners do not reject it.
 func local4to6(network, local string) (net6, local64 string) {
 	ipp, err := netip.ParseAddrPort(local)
 	if err != nil || !ipp.IsValid() {
 		return network, ""
 	}
 	if ipp.Addr().Is4() {
-		return net4to6(network), netip.AddrPortFrom(netip.IPv6Unspecified(), ipp.Port()).String()
+		return network, local
 	}
 	if !ipp.Addr().Is4In6() {
 		return net4to6(network), local

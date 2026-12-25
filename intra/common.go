@@ -256,10 +256,18 @@ func (h *baseHandler) onFlow(localaddr, target netip.AddrPort) (fm *Mark, undidA
 				gw = h.resolver.Gateway()
 			}
 			algActive := gw != nil && gw.Translating()
-			if dnsx.IsAlgIP(target.Addr(), algActive) {
-				log.W4(cid, "com: %s: onFlow: %s orphan alg ip %s (algActive? %t) for %s => %s; block!",
-					h.proto, cid, target.Addr(), algActive, src, dst)
-				return optionsBlock, true, "", ""
+			// Only match the dedicated IPv6 ALG prefix here; uncached literal
+			// IPv4 CGNAT (100.64.0.0/10) destinations may be legitimate traffic
+			// even when ALG translation is active, so let them reach listener.Flow.
+			if dnsx.IsAlgIP(target.Addr(), false) {
+				act := "block!"
+				if fm.PIDCSV != ipn.Block {
+					act = "exit!"
+				}
+				log.W4(cid, "com: %s: onFlow: %s orphan alg ip %s (algActive? %t) for %s => %s; %s",
+					h.proto, cid, target.Addr(), algActive, src, dst, act)
+				// Respect BlockModeNone (fm == copyMark(optionsExit)) and avoid returning shared optionsBlock.
+				return fm, true, "", ""
 			}
 		}
 		if log.Debug {

@@ -25,29 +25,29 @@ func TestExit64Local4to6(t *testing.T) {
 			name:      "udp4_ipv4_any",
 			network:   "udp4",
 			local:     "0.0.0.0:0",
-			wantNet:   "udp6",
-			wantLocal: "[::]:0",
+			wantNet:   "udp4",
+			wantLocal: "0.0.0.0:0",
 		},
 		{
 			name:      "tcp4_ipv4_loopback",
 			network:   "tcp4",
 			local:     "127.0.0.1:8080",
-			wantNet:   "tcp6",
-			wantLocal: "[::]:8080",
+			wantNet:   "tcp4",
+			wantLocal: "127.0.0.1:8080",
 		},
 		{
 			name:      "udp_dualstack_ipv4",
 			network:   "udp",
 			local:     "10.0.0.1:5353",
 			wantNet:   "udp",
-			wantLocal: "[::]:5353",
+			wantLocal: "10.0.0.1:5353",
 		},
 		{
 			name:      "tcp_dualstack_ipv4",
 			network:   "tcp",
 			local:     "192.168.1.10:443",
 			wantNet:   "tcp",
-			wantLocal: "[::]:443",
+			wantLocal: "192.168.1.10:443",
 		},
 		{
 			name:      "udp4_ipv6_local_upgraded",
@@ -104,7 +104,7 @@ func TestExit64AnnounceAndAccept(t *testing.T) {
 	h := NewExit64Proxy(ctx, nil)
 	t.Cleanup(func() { _ = h.Stop() })
 
-	t.Run("announce_udp4_rewrites_to_udp6", func(t *testing.T) {
+	t.Run("announce_udp4_keeps_ipv4", func(t *testing.T) {
 		pc, err := h.Announce("udp4", "0.0.0.0:0")
 		if err != nil {
 			t.Fatalf("Announce(udp4, 0.0.0.0:0) failed: %v", err)
@@ -112,12 +112,12 @@ func TestExit64AnnounceAndAccept(t *testing.T) {
 		t.Cleanup(func() { _ = pc.Close() })
 
 		ipp, err := netip.ParseAddrPort(pc.LocalAddr().String())
-		if err != nil || !ipp.IsValid() || !ipp.Addr().Is6() {
-			t.Fatalf("expected valid IPv6 bound addr, got %v (err=%v)", pc.LocalAddr(), err)
+		if err != nil || !ipp.IsValid() || !ipp.Addr().Is4() {
+			t.Fatalf("expected valid IPv4 bound addr, got %v (err=%v)", pc.LocalAddr(), err)
 		}
 	})
 
-	t.Run("accept_tcp4_rewrites_to_tcp6", func(t *testing.T) {
+	t.Run("accept_tcp4_keeps_ipv4", func(t *testing.T) {
 		ln, err := h.Accept("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("Accept(tcp4, 127.0.0.1:0) failed: %v", err)
@@ -125,8 +125,8 @@ func TestExit64AnnounceAndAccept(t *testing.T) {
 		t.Cleanup(func() { _ = ln.Close() })
 
 		ipp, err := netip.ParseAddrPort(ln.Addr().String())
-		if err != nil || !ipp.IsValid() || !ipp.Addr().Is6() {
-			t.Fatalf("expected valid IPv6 listener addr, got %v (err=%v)", ln.Addr(), err)
+		if err != nil || !ipp.IsValid() || !ipp.Addr().Is4() {
+			t.Fatalf("expected valid IPv4 listener addr, got %v (err=%v)", ln.Addr(), err)
 		}
 	})
 

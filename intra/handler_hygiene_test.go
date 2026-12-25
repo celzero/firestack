@@ -746,3 +746,197 @@ func TestTCPHandlerNatAssocBeforeForward(t *testing.T) {
 		t.Fatalf("older connection close overwrote natAssoc: got %v, want %v", gotAfter, want2)
 	}
 }
+
+type fakeTranslatingGateway struct {
+	dnsx.Gateway
+	translating bool
+}
+
+func (g *fakeTranslatingGateway) Translating() bool { return g.translating }
+func (g *fakeTranslatingGateway) X(netip.Addr, string, string, ...string) ([]netip.Addr, bool) {
+	return nil, false
+}
+func (g *fakeTranslatingGateway) PTR(netip.Addr, string, string, string, bool) (string, bool) {
+	return "", false
+}
+func (g *fakeTranslatingGateway) RDNSBL(netip.Addr) string { return "" }
+
+type fakeGwResolver struct {
+	dnsx.Resolver
+	gw dnsx.Gateway
+}
+
+func (r *fakeGwResolver) Gateway() dnsx.Gateway          { return r.gw }
+func (r *fakeGwResolver) IsDnsAddrPort(netip.AddrPort) bool { return false }
+
+type countingFlowListener struct {
+	pre       *PreMark
+	flow      *Mark
+	flowCalls atomic.Int32
+}
+
+func (l *countingFlowListener) Preflow(_ int32, _ int32, _, _, _ string) *PreMark { return l.pre }
+func (l *countingFlowListener) Flow(_ int32, _ int32, _, _, _, _, _, _, _ string, _ bool) *Mark {
+	l.flowCalls.Add(1)
+	return l.flow
+}
+func (l *countingFlowListener) Inflow(_ int32, _ int32, _, _, _ string) *Mark { return nil }
+func (l *countingFlowListener) Flowing(*Mark)                                 {}
+func (l *countingFlowListener) Postflow(*FlowSummary)                         {}
+
+func TestOrphanAlgIPCGNATAndBlockModeNone(t *testing.T) {
+	saveFlowSettings(t)
+	settings.Loopingback.Store(false)
+
+	src := netip.MustParseAddrPort("10.0.0.2:40000")
+	cgnatDst := netip.MustParseAddrPort("100.64.1.2:443")
+	alg6Dst := netip.MustParseAddrPort("[64:ff9b:1:da19:100::1]:443")
+	gw := &fakeTranslatingGateway{translating: true}
+
+	newHandler := func(l FlowListener) *baseHandler {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		return newBaseHandler(ctx, ProtoTypeTCP, &fakeGwResolver{gw: gw}, &fakeProxyProvider{}, l)
+	}
+
+	t.Run("uncached_cgnat_reaches_flow_in_filter_mode", func(t *testing.T) {
+		settings.BlockMode.Store(settings.BlockModeFilter)
+		l := &countingFlowListener{
+			pre:  &PreMark{UID: "10123"},
+			flow: &Mark{CID: "c-cgnat-filter", PIDCSV: ipn.Exit},
+		}
+		h := newHandler(l)
+		res, undid, _, _ := h.onFlow(src, cgnatDst)
+		if l.flowCalls.Load() != 1 {
+			t.Fatalf("expected listener.Flow called once for uncached CGNAT, got %d", l.flowCalls.Load())
+		}
+		if undid {
+			t.Fatalf("expected undidAlg=false for uncached literal CGNAT")
+		}
+		if res == nil || res.PIDCSV != ipn.Exit {
+			t.Fatalf("expected PIDCSV %q, got %+v", ipn.Exit, res)
+		}
+	})
+
+	t.Run("uncached_cgnat_reaches_flow_in_block_mode_none", func(t *testing.T) {
+		settings.BlockMode.Store(settings.BlockModeNone)
+		l := &countingFlowListener{
+			pre:  &PreMark{UID: "10123"},
+			flow: &Mark{CID: "c-cgnat-none", PIDCSV: ipn.Exit},
+		}
+		h := newHandler(l)
+		res, undid, _, _ := h.onFlow(src, cgnatDst)
+		if l.flowCalls.Load() != 1 {
+			t.Fatalf("expected listener.Flow called once for uncached CGNAT in BlockModeNone, got %d", l.flowCalls.Load())
+		}
+		if undid || res == nil || res.PIDCSV != ipn.Exit {
+			t.Fatalf("unexpected result undid=%t res=%+v", undid, res)
+		}
+	})
+
+	t.Run("orphan_alg6_blocked_in_filter_mode_with_copy", func(t *testing.T) {
+		settings.BlockMode.Store(settings.BlockModeFilter)
+		l := &countingFlowListener{
+			pre:  &PreMark{UID: "10123"},
+			flow: &Mark{CID: "c-alg6-filter", PIDCSV: ipn.Exit},
+		}
+		h := newHandler(l)
+		res, undid, _, _ := h.onFlow(src, alg6Dst)
+		if l.flowCalls.Load() != 0 {
+			t.Fatalf("expected listener.Flow skipped for orphan ALG6, got %d calls", l.flowCalls.Load())
+		}
+		if !undid || res == nil || res == optionsBlock || res.PIDCSV != ipn.Block {
+			t.Fatalf("expected copied optionsBlock for orphan ALG6, got undid=%t res=%+v", undid, res)
+		}
+	})
+
+	t.Run("orphan_alg6_exits_in_block_mode_none", func(t *testing.T) {
+		settings.BlockMode.Store(settings.BlockModeNone)
+		l := &countingFlowListener{
+			pre:  &PreMark{UID: "10123"},
+			flow: &Mark{CID: "c-alg6-none", PIDCSV: ipn.Exit},
+		}
+		h := newHandler(l)
+		res, undid, _, _ := h.onFlow(src, alg6Dst)
+		if l.flowCalls.Load() != 0 {
+			t.Fatalf("expected listener.Flow skipped for orphan ALG6, got %d calls", l.flowCalls.Load())
+		}
+		if !undid || res == nil || res == optionsExit || res.PIDCSV != ipn.Exit {
+			t.Fatalf("expected copied optionsExit for orphan ALG6 in BlockModeNone, got undid=%t res=%+v", undid, res)
+		}
+	})
+}
+
+type fakeHygieneIcmpResolver struct {
+	dnsx.Resolver
+}
+
+func (r *fakeHygieneIcmpResolver) Gateway() dnsx.Gateway                  { return nil }
+func (r *fakeHygieneIcmpResolver) IsNat64(string, netip.Addr) bool        { return false }
+func (r *fakeHygieneIcmpResolver) X46(string, netip.Addr) netip.Addr      { return netip.Addr{} }
+func (r *fakeHygieneIcmpResolver) IsDnsAddrPort(netip.AddrPort) bool      { return false }
+
+type fakeHygieneIcmpProxyProvider struct {
+	ipn.ProxyProvider
+	lastDst netip.AddrPort
+	calls   atomic.Int32
+}
+
+func (p *fakeHygieneIcmpProxyProvider) AutoActive() bool { return false }
+func (p *fakeHygieneIcmpProxyProvider) ProxyTo(_ string, ipp netip.AddrPort, _, _ string, _ []string) (ipn.Proxy, error) {
+	p.calls.Add(1)
+	p.lastDst = ipp
+	return nil, errors.New("stop before socket dial")
+}
+
+type fakeHygieneIcmpListener struct {
+	Listener
+	mark *Mark
+}
+
+func (l *fakeHygieneIcmpListener) Preflow(_ int32, _ int32, _, _, _ string) *PreMark {
+	return &PreMark{UID: "unknown"}
+}
+
+func (l *fakeHygieneIcmpListener) Flow(_ int32, _ int32, _, _, _, _, _, _, _ string, _ bool) *Mark {
+	return l.mark
+}
+
+func (l *fakeHygieneIcmpListener) Flowing(*Mark)       {}
+func (l *fakeHygieneIcmpListener) Postflow(*FlowSummary) {}
+
+func TestHandlerHygieneIcmpMarkIPGuard(t *testing.T) {
+	saveFlowSettings(t)
+	settings.BlockMode.Store(settings.BlockModeFilter)
+	settings.Loopingback.Store(false)
+
+	src := netip.MustParseAddrPort("10.0.0.2:1234")
+	origTarget := netip.MustParseAddrPort("1.2.3.4:0")
+	overrideV4 := netip.MustParseAddrPort("8.8.8.8:0")
+
+	t.Run("same_family_override_preserved", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		px := &fakeHygieneIcmpProxyProvider{}
+		l := &fakeHygieneIcmpListener{mark: &Mark{CID: "icmp-hygiene-same", PIDCSV: ipn.Exit, IP: "8.8.8.8"}}
+		h := NewICMPHandler(ctx, &fakeHygieneIcmpResolver{}, px, l).(*icmpHandler)
+		_ = h.Ping([]byte{8, 0, 0, 0, 0, 0, 0, 0}, src, origTarget)
+		if px.calls.Load() != 1 || px.lastDst != overrideV4 {
+			t.Fatalf("expected ProxyTo once with %v, got calls=%d dst=%v", overrideV4, px.calls.Load(), px.lastDst)
+		}
+	})
+
+	t.Run("opposite_family_override_rejected", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		px := &fakeHygieneIcmpProxyProvider{}
+		l := &fakeHygieneIcmpListener{mark: &Mark{CID: "icmp-hygiene-cross", PIDCSV: ipn.Exit, IP: "2001:db8::99"}}
+		h := NewICMPHandler(ctx, &fakeHygieneIcmpResolver{}, px, l).(*icmpHandler)
+		_ = h.Ping([]byte{8, 0, 0, 0, 0, 0, 0, 0}, src, origTarget)
+		if px.calls.Load() != 1 || px.lastDst != origTarget {
+			t.Fatalf("expected ProxyTo once with %v, got calls=%d dst=%v", origTarget, px.calls.Load(), px.lastDst)
+		}
+	})
+}
