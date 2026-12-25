@@ -545,12 +545,27 @@ func (f *icmpForwarder) icmpErr6(id stack.TransportEndpointID, pkt *stack.Packet
 	return werr
 }
 
-func loge(err tcpip.Error) (f log.LogFn) {
-	f = log.E
-	if err == nil {
-		f = log.V
+// isRouteTeardownErr reports gVisor route errors expected during net_change
+// teardown (disabled NIC or removed/expired local address endpoint).
+func isRouteTeardownErr(err tcpip.Error) bool {
+	switch err.(type) {
+	case *tcpip.ErrInvalidEndpointState:
+		return true
+	default:
+		return false
 	}
-	return
+}
+
+func loge(err tcpip.Error) (f log.LogFn) {
+	if err == nil {
+		return log.V
+	}
+	// Avoid error-level spam when an in-flight ICMP reply or error races with
+	// route invalidation during network teardown.
+	if isRouteTeardownErr(err) {
+		return log.D
+	}
+	return log.E
 }
 
 func l4l7(pkt *stack.PacketBuffer, sz uint32) ([]byte, error) {
