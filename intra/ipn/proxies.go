@@ -1317,13 +1317,27 @@ func (px *proxifier) RefreshProxies() string {
 	for _, p := range px.p {
 		curp := p
 		id := idstr(curp)
+		// Skip paused proxies up front so RefreshProxies avoids spawning a
+		// goroutine that immediately fails with errProxyPaused.
+		if curp.Status() == TPU {
+			log.D("proxy: refresh (%s/%s/%s) skipped: paused", id, curp.Type(), curp.GetAddr())
+			continue
+		}
 		which = append(which, id)
 		// some proxy.Refershes may be slow due to network requests, hence
 		// preferred to run in a goroutine to avoid blocking the caller.
 		// ex: wgproxy.Refresh -> multihost.Refersh -> dialers.Resolve
 		core.Gx("pxr.RefreshProxies: "+id, func() {
 			if err := curp.Refresh(); err != nil {
-				log.E("proxy: refresh (%s/%s/%s) failed: %v", id, curp.Type(), curp.GetAddr(), err)
+				// Handle pause/stop races occurring after the status check above
+				// without logging expected lifecycle states at error level.
+				if errors.Is(err, errProxyPaused) {
+					log.D("proxy: refresh (%s/%s/%s) skipped: %v", id, curp.Type(), curp.GetAddr(), err)
+				} else if errors.Is(err, errProxyStopped) {
+					log.I("proxy: refresh (%s/%s/%s) skipped: %v", id, curp.Type(), curp.GetAddr(), err)
+				} else {
+					log.E("proxy: refresh (%s/%s/%s) failed: %v", id, curp.Type(), curp.GetAddr(), err)
+				}
 			}
 		})
 	}
