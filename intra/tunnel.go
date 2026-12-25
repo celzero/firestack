@@ -153,14 +153,24 @@ func (l *clogAdapter) Log(lvl log.LogLevel, msg log.Logmsg) {
 }
 
 func NewTunnel(fd, tunmtu int, ifaddrs, fakedns string, dtr DefaultDNS, bdg Bridge) (t Tunnel, err error) {
-	return NewTunnel2(fd, tunmtu, tunmtu, ifaddrs, fakedns, dtr, bdg)
+	return NewTunnel3(fd, tunmtu, tunmtu, settings.Ns46, ifaddrs, fakedns, dtr, bdg)
 }
 
 func NewTunnel2(fd, linkmtu, tunmtu int, ifaddrs, fakedns string, dtr DefaultDNS, bdg Bridge) (t Tunnel, err error) {
+	return NewTunnel3(fd, linkmtu, tunmtu, settings.Ns46, ifaddrs, fakedns, dtr, bdg)
+}
+
+func NewTunnel3(fd, linkmtu, tunmtu, engine int, ifaddrs, fakedns string, dtr DefaultDNS, bdg Bridge) (t Tunnel, err error) {
 	defer core.Recover(core.Exit11, "i.newTunnel")
 
-	log.D("tun: <<< new >>>; start; fd: %d, tunmtu: %d, linkmtu: %d, ifaddrs: %s, fakedns: %s, dtr? %t, bdg? %t",
-		fd, tunmtu, linkmtu, ifaddrs, fakedns, dtr != nil, bdg != nil)
+	if linkmtu <= 0 {
+		linkmtu = tunmtu
+	}
+	l3 := settings.L3(engine)
+	const dualstack = settings.IP46
+
+	log.D("tun: <<< new >>>; start; fd: %d, tunmtu: %d, linkmtu: %d, engine: %d (%s), ifaddrs: %s, fakedns: %s, dtr? %t, bdg? %t",
+		fd, tunmtu, linkmtu, engine, l3, ifaddrs, fakedns, dtr != nil, bdg != nil)
 
 	if dtr == nil || core.IsNil(dtr) {
 		dtr, err = NewBuiltinDefaultDNS()
@@ -189,12 +199,10 @@ func NewTunnel2(fd, linkmtu, tunmtu int, ifaddrs, fakedns string, dtr DefaultDNS
 
 	go core.EitherOr(countdown, ontimeout, mktunTimeout)
 
-	const dualstack = settings.IP46
-
 	// dns64 queries are deferred (see dns64.AddResolver), by which time the
 	// resolver below is wired in via natpt.Kickstart.
 	natpt := x64.NewNatPt2(ctx)
-	proxies := ipn.NewProxifier(ctx, dualstack, linkmtu, bdg, bdg)
+	proxies := ipn.NewProxifier(ctx, l3, linkmtu, bdg, bdg)
 	services := rnet.NewServices(ctx, proxies, bdg, bdg)
 
 	if proxies == nil || services == nil {
@@ -222,12 +230,12 @@ func NewTunnel2(fd, linkmtu, tunmtu int, ifaddrs, fakedns string, dtr DefaultDNS
 	resolver.Add(newFixedTransport())                       // fixed
 	resolver.Add(newPlusTransport(ctx, resolver))           // fixed
 	resolver.Add(newDNSCryptTransport(ctx, proxies))        // fixed
-	resolver.Add(newMDNSTransport(ctx, dualstack, proxies)) // fixed
+	resolver.Add(newMDNSTransport(ctx, l3, proxies)) // fixed
 
 	log.D("tun: <<< new >>>; resolvers: ok")
 
-	dialers.IPProtos(dualstack) // assume dual-stack
-	dialers.Mapper(resolver)    // namespace aware os-resolver for pkg dialers
+	dialers.IPProtos(l3)
+	dialers.Mapper(resolver) // namespace aware os-resolver for pkg dialers
 
 	var src []netip.Prefix
 	for s := range strings.SplitSeq(ifaddrs, ",") {
@@ -279,7 +287,7 @@ func NewTunnel2(fd, linkmtu, tunmtu int, ifaddrs, fakedns string, dtr DefaultDNS
 	context.AfterFunc(ctx, dialers.Clear)
 	context.AfterFunc(ctx, ipn.ClearIPMeta)
 	context.AfterFunc(ctx, func() { dialers.Mapper(nil) })
-	log.I("tun: <<< new >>>; tunnel ok; reverser? %v", rerr)
+	log.I("tun: <<< new >>>; tunnel ok; l3: %s, happy eyeballs? %t, reverser? %v", l3, settings.HappyEyeballs(), rerr)
 	return rt, nil
 }
 
@@ -492,7 +500,7 @@ func (t *rtunnel) stat() (*x.NetStat, error) {
 	out.RDNSIn.Looping = settings.Loopingback.Load()
 	out.RDNSIn.Slowdown = settings.SingleThreaded.Load()
 	out.RDNSIn.NewWireGuard = boolstr(settings.ExperimentalWireGuard.Load(), settings.FloodWireGuard.Load())
-	out.RDNSIn.HappyEyeballs = settings.HappyEyeballs.Load()
+	out.RDNSIn.HappyEyeballs = settings.HappyEyeballs()
 	out.RDNSIn.EIMEIF = boolstr(settings.EndpointIndependentMapping.Load(), settings.EndpointIndependentFiltering.Load())
 	out.RDNSIn.OwnTunFd = settings.OwnTunFd.Load()
 	out.RDNSIn.PortForward = settings.PortForward.Load()

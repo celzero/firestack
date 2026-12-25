@@ -75,10 +75,30 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 	// flow is alg/nat-aware, do not change target or any addrs
 	res, undidAlg, realips, doms := h.onFlow(source, target)
 
-	h.maybeReplaceDest(res, &target)
+	origTarget := target
+	if h.maybeReplaceDest(res, &target) {
+		// Reject opposite-family Mark.IP overrides because raw `msg` carries the
+		// ICMP header/type matching `origTarget`'s IP family (v4=type 8, v6=type 128).
+		if target.Addr().Unmap().Is4() != origTarget.Addr().Unmap().Is4() {
+			log.W("t.icmp: ignoring cross-family dest override %s => %s", origTarget, target)
+			target = origTarget
+		} else {
+			realips = target.Addr().String()
+			undidAlg = false
+		}
+	}
+	targetIsLocalNat64 := !core.IsNil(h.resolver) && h.resolver.IsNat64(dnsx.Local464Resolver, target.Addr())
 
 	preferred, _, _ := filterFamilyForDialing(h.resolver, realips)
-	dst := h.oneRealIPPort(preferred, target, !undidAlg)
+	dst := h.oneRealIPPort(preferred, target, !undidAlg && !targetIsLocalNat64)
+	// Raw `msg` carries the ICMP version matching `origTarget`'s IP family (v4=type 8,
+	// v6=type 128). Do not send it over a ping socket of the opposite family (e.g.
+	// ICMPv4 written to udp6 after X46 translation); keep `dst` family-aligned.
+	// Fall back to `target` (not `origTarget`) so an accepted same-family Mark.IP
+	// override is preserved; opposite-family overrides were rejected above.
+	if dst.Addr().Unmap().Is4() != origTarget.Addr().Unmap().Is4() {
+		dst = target
+	}
 	// on Android, uid is always "unknown" for icmp
 	cid, uid, _, pids := h.judge(res)
 	smm := icmpSummary(cid, uid)
@@ -165,13 +185,13 @@ func (h *icmpHandler) Ping(msg []byte, source, target netip.AddrPort) (echoed bo
 
 	tx = len(msg)
 	// todo: construct ICMP header? github.com/prometheus-community/pro-bing/blob/0bacb2d5e7/ping.go#L717
-	reply, from, err := core.Echo(uc, msg, net.UDPAddrFromAddrPort(dst), target.Addr().Is4())
+	reply, from, err := core.Echo(uc, msg, net.UDPAddrFromAddrPort(dst), dst.Addr().Unmap().Is4())
 	rx = len(reply)
 	rtt = time.Since(rttstart)
 	// todo: ignore non-ICMP replies in b: github.com/prometheus-community/pro-bing/blob/0bacb2d5e7/ping.go#L630
 	logev4(cid, err)("t.icmp: ingress: read(%v <= %v / %v) ping done (send: %d, recv: %d, rtt: %s); postflow? %t; err? %v",
 		source, from, dst, tx, rx, core.FmtPeriod(rtt), awaited, err)
 
-	// TODO: on timeout errs, return false?
-	return true // echoed
+	// Propagate write/read errors instead of unconditionally reporting echoed=true.
+	return err == nil
 }

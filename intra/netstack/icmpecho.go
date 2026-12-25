@@ -246,25 +246,99 @@ func (r *icmpResponder) echoReply(pkt *wire.Parsed, d []byte, ok bool) ([]byte, 
 	case 4:
 		icmpHdr := pkt.ICMP4Header()
 		(&icmpHdr).ToResponse()
+		payload := d
 		if !ok {
 			(&icmpHdr).Type = wire.ICMP4Unreachable
 			(&icmpHdr).Code = wire.ICMP4HostUnreachable
+			// RFC 1812 §4.3.2.3: never emit ICMP errors for unspecified source,
+			// multicast, or limited-broadcast destinations.
+			origSrc := pkt.Src.Addr()
+			origDst := pkt.Dst.Addr()
+			if !origSrc.Is4() || origSrc.IsUnspecified() || origDst.IsMulticast() || origDst == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+				return nil, 0, 0, icmpHdr.Stringer(), nil
+			}
+			// Replace echo id/seq/data with 4-byte zero unused field + quoted original packet.
+			payload = icmpUnreachablePayload(pkt, header.IPv4MinimumProcessableDatagramSize, wire.IP4HeaderLength, header.IPv4MinimumSize+header.ICMPv4MinimumErrorPayloadSize)
+			if len(payload) == 0 {
+				return nil, 0, 0, icmpHdr.Stringer(), nil
+			}
 		}
 		tag := icmpHdr.Stringer()
-		return wire.Generate(&icmpHdr, d), header.IPv4ProtocolNumber, header.ICMPv4ProtocolNumber, tag, nil
+		return wire.Generate(&icmpHdr, payload), header.IPv4ProtocolNumber, header.ICMPv4ProtocolNumber, tag, nil
 	case 6:
 		icmpHdr := pkt.ICMP6Header()
 		(&icmpHdr).ToResponse()
+		payload := d
 		if !ok {
 			(&icmpHdr).Type = wire.ICMP6Unreachable
 			(&icmpHdr).Code = wire.ICMP6NoRoute
+			// RFC 4443 §2.4(e): never emit ICMPv6 errors for unspecified source
+			// or multicast destinations.
+			origSrc := pkt.Src.Addr()
+			origDst := pkt.Dst.Addr()
+			if !origSrc.Is6() || origSrc.IsUnspecified() || origDst.IsMulticast() {
+				return nil, 0, 0, icmpHdr.Stringer(), nil
+			}
+			// Replace echo id/seq/data with 4-byte zero unused field + quoted original packet.
+			payload = icmpUnreachablePayload(pkt, header.IPv6MinimumMTU, wire.IP6HeaderLength, header.IPv6MinimumSize)
+			if len(payload) == 0 {
+				return nil, 0, 0, icmpHdr.Stringer(), nil
+			}
 		}
 		tag := icmpHdr.Stringer()
 		// github.com/tailscale/tailscale/blob/7de1b0b33082cc/wgengine/userspace.go#L577
-		return wire.Generate(&icmpHdr, d), header.IPv6ProtocolNumber, header.ICMPv6ProtocolNumber, tag, nil
+		return wire.Generate(&icmpHdr, payload), header.IPv6ProtocolNumber, header.ICMPv6ProtocolNumber, tag, nil
 	default:
 		return nil, 0, 0, "<nil>", fmt.Errorf("unsupported ip version: %d", pkt.IPVersion)
 	}
+}
+
+// icmpUnreachablePayload builds the body following the 4-byte ICMP
+// type/code/checksum header for Destination Unreachable (RFC 1812 §4.3.2.3 /
+// RFC 4443 §2.4(c)): 4 zero unused bytes followed by as much of the original
+// IP packet as fits within maxPacketSize (576 for IPv4, 1280 for IPv6).
+func icmpUnreachablePayload(pkt *wire.Parsed, maxPacketSize, ipHdrSize, minQuote int) []byte {
+	const icmpCommonHdrLen = 4 // type(1) + code(1) + checksum(2)
+	const icmpUnusedLen = 4    // RFC 792 / RFC 4443 unused 4-byte field
+
+	orig := pkt.Buffer()
+	if len(orig) < ipHdrSize {
+		return nil
+	}
+	if pkt.IPVersion == 4 {
+		ip4 := header.IPv4(orig)
+		ihl := int(ip4.HeaderLength())
+		if ihl < header.IPv4MinimumSize || len(orig) < ihl {
+			return nil
+		}
+		// Clamp to the IPv4 total length so trailing buffer padding is not quoted.
+		if total := int(ip4.TotalLength()); total >= ihl && total < len(orig) {
+			orig = orig[:total]
+		}
+		// Require at least the full IPv4 header (including options) plus 8 bytes of L4.
+		if minQuote < ihl+header.ICMPv4MinimumErrorPayloadSize {
+			minQuote = ihl + header.ICMPv4MinimumErrorPayloadSize
+		}
+	} else if pkt.IPVersion == 6 {
+		ip6 := header.IPv6(orig)
+		// Clamp to the IPv6 fixed header + payload length so trailing padding is not quoted.
+		if total := header.IPv6MinimumSize + int(ip6.PayloadLength()); total < len(orig) {
+			orig = orig[:total]
+		}
+	}
+	if len(orig) < minQuote {
+		return nil
+	}
+	maxQuote := maxPacketSize - ipHdrSize - icmpCommonHdrLen - icmpUnusedLen
+	if maxQuote < minQuote {
+		return nil
+	}
+	if len(orig) > maxQuote {
+		orig = orig[:maxQuote]
+	}
+	out := make([]byte, icmpUnusedLen+len(orig))
+	copy(out[icmpUnusedLen:], orig)
+	return out
 }
 
 func (r *icmpResponder) inject(nic tcpip.NICID, proto tcpip.NetworkProtocolNumber, l4proto tcpip.TransportProtocolNumber, packet []byte) {

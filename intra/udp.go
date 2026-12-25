@@ -39,6 +39,7 @@ import (
 	"github.com/celzero/firestack/intra/core"
 	"github.com/celzero/firestack/intra/ipn"
 	"github.com/celzero/firestack/intra/netstack"
+	"github.com/celzero/firestack/intra/protect"
 )
 
 type udpHandler struct {
@@ -117,7 +118,7 @@ func (h *udpHandler) ReverseProxy(gconn *netstack.GUDPConn, in net.Conn, to, fro
 	} // else: pid should only be ipn.Ingress
 
 	if err := gconn.Establish(); err != nil { // gconn.Establish() failed
-		err = log.EE4(cid, "udp: %s [%s]: reverse: %s gconn.Est, err %s => %s: %v", cid, uid, to, from, err)
+		err = log.EE4(cid, "udp: %s [%s]: reverse: gconn.Est, err %s => %s: %v", cid, uid, to, from, err)
 		clos(gconn, in) // teardown
 		h.queueSummary(smm.done(err))
 		return false // not ok
@@ -144,7 +145,10 @@ func (h *udpHandler) Error(gconn *netstack.GUDPConn, src, target netip.AddrPort,
 		return
 	}
 	res, undidAlg, realips, domains := h.onFlow(src, target)
-	h.maybeReplaceDest(res, &target)
+	if h.maybeReplaceDest(res, &target) {
+		realips = target.Addr().String()
+		undidAlg = false
+	}
 	cid, uid, fid, pids := h.judge(res)
 	smm := udpSummary(cid, uid, src.Addr(), target.Addr())
 
@@ -213,7 +217,10 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 	// flow is alg/nat-aware, do not change target or any addrs
 	res, undidAlg, realips, domains := h.onFlow(src, target)
 
-	h.maybeReplaceDest(res, &target)
+	if h.maybeReplaceDest(res, &target) {
+		realips = target.Addr().String()
+		undidAlg = false
+	}
 
 	// when target is local nat64 ip6 address, it cannot be really dialed in to
 	// as it only exists within the tunnel to facilitate 6to4 translation; that is
@@ -335,7 +342,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		selectedTarget = dstipp
 
 		if err != nil || px == nil {
-			log.W4(cid, "udp: connect: #%d: %s [%s] failed to get proxy from %s: %v", i, cid, uid, pxid, err)
+			log.W4(cid, "udp: connect: #%d: %s [%s] failed to get proxy from %v: %v", i, cid, uid, pids, err)
 			errs = err // disconnect if loop terminates
 			continue
 		}
@@ -368,12 +375,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 					i, cid, uid, pxid, selectedTarget, mux, canportfwd)
 			}
 
-			if canportfwd {
-				boundSrc := makeAnyAddrPort(src)
-				pc, err = px.Dialer().DialBind("udp", boundSrc.String(), selectedTarget.String())
-			} else {
-				pc, err = px.Dialer().Dial("udp", selectedTarget.String())
-			}
+			pc, err = dialUDPTarget(px, cid, pxid, src, selectedTarget, canportfwd)
 		}
 		if err == nil {
 			errs = nil // reset errs
@@ -418,7 +420,7 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		laddr = x.LocalAddr()
 	default:
 		clos(pc)
-		log.E4(cid, "udp: connect: %s [%s] proxy(%s) does not impl core.UDPConn(%s/%s); mux? %t",
+		log.E4(cid, "udp: connect: %s [%s] proxy(%s) does not impl core.UDPConn(%s/%s); mux? %t / fwd? %t",
 			cid, uid, pxid, target, selectedTarget, mux, canportfwd)
 		return nil, smm, errUdpSetupConn // disconnect
 	}
@@ -427,4 +429,33 @@ func (h *udpHandler) Connect(gconn *netstack.GUDPConn, src, target netip.AddrPor
 		cid, uid, pxid, px.GetAddr(), laddr, target, selectedTarget, fallingback, mux, canportfwd)
 
 	return pc, smm, nil // connect
+}
+
+// dialUDPTarget dials selectedTarget over UDP, attempting family-aligned DialBind when
+// port-forwarding is enabled and falling back to Dial if DialBind fails.
+func dialUDPTarget(px ipn.Proxy, cid, pxid string, src, selectedTarget netip.AddrPort, canportfwd bool) (pc protect.Conn, err error) {
+	if core.IsNil(px) {
+		return nil, errUdpSetupConn
+	}
+	d := px.Dialer()
+	if core.IsNil(d) {
+		return nil, errUdpSetupConn
+	}
+	dialbindOK := false
+	if canportfwd {
+		if boundSrc := makeAnyAddrPort(src, selectedTarget); boundSrc.IsValid() {
+			pc, err = d.DialBind("udp", boundSrc.String(), selectedTarget.String())
+			dialbindOK = err == nil
+			logwif4(cid, !dialbindOK)("udp: %s dialbind ok? %t (%s [%s] => %s via %s); err? %v",
+				cid, dialbindOK, src, boundSrc, selectedTarget, pxid, err)
+			if !dialbindOK && pc != nil {
+				clos(pc)
+				pc = nil
+			}
+		}
+	}
+	if !dialbindOK {
+		pc, err = d.Dial("udp", selectedTarget.String())
+	}
+	return pc, err
 }

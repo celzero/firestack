@@ -187,8 +187,8 @@ func NewGTunnel(pctx context.Context, fd, mtu int, l3 string, hdl netstack.GConn
 
 	var nic tcpip.NICID
 	if l3 != settings.IP46 {
-		l3 = settings.IP46 // always dual-stack
 		log.W("tun: new netstack(%d) l3 is %s needed %s", fd, l3, settings.IP46)
+		l3 = settings.IP46 // always dual-stack
 	}
 	// set route before calling Up
 	netstack.Route(stack, l3)
@@ -212,8 +212,7 @@ func NewGTunnel(pctx context.Context, fd, mtu int, l3 string, hdl netstack.GConn
 		closed: atomic.Bool{},
 		once:   sync.Once{},
 	}
-	t.sid.Store(int64(fd))          // fd is the og tun device
-	t.setRoute(settings.Engine(l3)) // sets happy eyeballs
+	t.sid.Store(int64(fd)) // fd is the og tun device
 	core.Go("tun.awaiter", t.waitForEndpoint)
 
 	return
@@ -255,7 +254,11 @@ func (t *gtunnel) SetLinkAndRoutes(fd, mtu, engine int) (err error) {
 	if err := t.setLink(fd, mtu); err != nil {
 		return err
 	}
-	return t.setRoute(engine)
+	// netstack routes are always dual-stack (settings.IP46); L3 dialer and HappyEyeballs
+	// state is owned exclusively by dialers.IPProtos in package intra.
+	log.I("tun: set link; netstack stays %s; engine %s; happy eyeballs? %t",
+		settings.IP46, settings.L3(engine), settings.HappyEyeballs())
+	return nil
 }
 
 func (t *gtunnel) setLink(fd, mtu int) (err error) {
@@ -277,14 +280,6 @@ func (t *gtunnel) setLink(fd, mtu int) (err error) {
 
 	log.I("tun: new link, fd(%d => %d) mtu(%d); err? %v", fd, myfd, mtu, err)
 	return err
-}
-
-func (t *gtunnel) setRoute(engine int) error {
-	// netstack route is never changed; always dual-stack
-	netstack.Route(t.stack, settings.IP46)
-	log.I("tun: new route; (no-op) got %s but set %s; doing happy eyeballs? %t",
-		settings.L3(engine), settings.IP46, settings.HappyEyeballs.Load())
-	return nil
 }
 
 func (t *gtunnel) Stat() (*x.NetStat, error) {

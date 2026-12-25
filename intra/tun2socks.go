@@ -158,10 +158,23 @@ func SetupConsole(console Console) error {
 // Throws an exception if the TUN file descriptor cannot be opened, or if the tunnel fails to
 // connect.
 func Connect(fd, linkmtu, tunmtu int, ifaddrs, fakedns string, dtr DefaultDNS, bdg Bridge) (t Tunnel, err error) {
-	if linkmtu <= 0 {
-		NewTunnel(fd, tunmtu, ifaddrs, fakedns, dtr, bdg)
-	}
-	return NewTunnel2(fd, linkmtu, tunmtu, ifaddrs, fakedns, dtr, bdg)
+	return ConnectWithProto(fd, linkmtu, tunmtu, settings.Ns46, ifaddrs, fakedns, dtr, bdg)
+}
+
+// ConnectWithProto creates firestack-administered tunnel with the specified IP protocol engine.
+// `fd` is the TUN device. The tunnel acquires an additional reference to it, which is
+// released by Disconnect(), so the caller must close `fd` and Disconnect() to close the TUN device.
+// `linkmtu` is the MTU of the underlying link (actual network). If <= 0, it is assumed to be same as `tunmtu`.
+// `tunmtu` is the MTU of the TUN device. This can be "faked", ie set to values larger than linkmtu. Typically, its value is same as `linkmtu`.
+// `engine` is the IP protocol engine (e.g. settings.Ns4, settings.Ns6, settings.Ns46).
+// `ifaddrs` is a comma-separated list of interface addresses with prefix lengths, "ip/prefixlen".
+// `fakedns` is a comman-separated list of the nameservers that the system believes it is using, in "host:port" style.
+// `bdg` is a kotlin object that implements the Bridge interface.
+// `dtr` is the DefaultDNS (see: intra.NewDefaultDNS); can be nil. Changeable via intra.AddDefaultTransport.
+// Throws an exception if the TUN file descriptor cannot be opened, or if the tunnel fails to
+// connect.
+func ConnectWithProto(fd, linkmtu, tunmtu, engine int, ifaddrs, fakedns string, dtr DefaultDNS, bdg Bridge) (t Tunnel, err error) {
+	return NewTunnel3(fd, linkmtu, tunmtu, engine, ifaddrs, fakedns, dtr, bdg)
 }
 
 // Connect2 is like Connect, but assumes defaults for linkmtu, ifaddrs, and fakedns
