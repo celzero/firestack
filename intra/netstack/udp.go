@@ -126,13 +126,11 @@ func udpForwarder(who string, s *stack.Stack, h GUDPConnHandler) *udp.Forwarder 
 
 	// dedupe in-flight forwarder handlers per 4-tuple. gvisor invokes the
 	// UDP forwarder handler inline, per-packet, with no in-flight tracking
-	// of its own; because the handler below is offloaded to a goroutine
-	// (to not wedge the netstack processors with potentially-blocking
-	// dials), two packets of the same flow could otherwise race to
-	// CreateEndpoint (only the first succeeds; the second errors out and
-	// would kill the flow). The slot is released once the flow's endpoint
-	// is registered (non-happy-eyeballs) or when the offloaded handler
-	// completes (happy-eyeballs, where Establish runs inside handle()).
+	// of its own; gc.Establish() runs inline before offloading handle() so
+	// subsequent datagrams of the same flow are delivered directly to the
+	// registered endpoint instead of being dropped by inFlight dedupe. The
+	// slot guards concurrent Establish() calls and is released once
+	// Establish() returns (including when HappyEyeballs is enabled).
 	var (
 		mu       sync.Mutex
 		inFlight = make(map[stack.TransportEndpointID]struct{})
@@ -181,6 +179,9 @@ func udpForwarder(who string, s *stack.Stack, h GUDPConnHandler) *udp.Forwarder 
 			delete(inFlight, id)
 			mu.Unlock()
 		}
+		// Release the dedupe slot on every return path (including panics
+		// inside makeGUDPConn/Establish).
+		defer landed()
 
 		gc := makeGUDPConn(who, s, req, src, dst)
 
@@ -198,50 +199,40 @@ func udpForwarder(who string, s *stack.Stack, h GUDPConnHandler) *udp.Forwarder 
 
 		// setup to recv right away, so that netstack's internal state is consistent
 		// in case there are multiple forwarders dispatching from the TUN device.
-		if !settings.HappyEyeballs() {
+		// Establish is a fast, local netstack op (bind + connect + register);
+		// do it inline even when HappyEyeballs is enabled so an error (ex: no
+		// route) is reported via ICMP port-unreachable (return false) and
+		// subsequent datagrams from the same 4-tuple reach the endpoint rather
+		// than being dropped by inFlight dedupe while handle() dials.
+		err := gc.Establish()
 
-			// Establish is a fast, local netstack op (bind + connect + register);
-			// do it inline so an error (ex: no route) is reported via ICMP
-			// port-unreachable (return false) as before.
-			err := gc.Establish()
-
-			if log.Debug {
-				logeif(err)("ns: udp: %s: forwarder: connect: %v; src(%v) dst(%v)",
-					who, err, src, dst)
-			}
-			if !retryLateConnect && err != nil {
-				// endpoint not registered; release the dedupe slot (no
-				// goroutine depends on it) and notify the handler off the
-				// processor goroutine: h.Error may block on onFlow (up to
-				// onFlowTimeout) and would otherwise block this processor.
-				defer landed()
-				core.Go("ns.udp.err."+src.String(), func() { h.Error(gc, src, dst, err) })
-				return false // not handled
-			}
-
-			// endpoint registered; the dedupe slot is no longer needed (later
-			// packets of this flow are delivered to the endpoint, not the
-			// forwarder). Offload the (potentially blocking) handler --
-			// onFlow, ProxyTo dials, muxTable.associate etc. -- off the
-			// netstack processor goroutine: gvisor calls the UDP forwarder
-			// handler inline (unlike TCP, which is launched via `go`), so a
-			// stuck dial here would wedge packet delivery for every flow
-			// hashed to this processor, stalling egress (WritePackets).
-			defer landed()
-			core.Go("ns.udp.fwd."+src.String(), func() {
-				handle(h, gc, src, dst, demux) // gc may be connected
-			})
-			return true // handled
-		} else {
-			// happy-eyeballs: Establish runs inside handle(); hold the dedupe
-			// slot until the offloaded handler completes so two packets of the
-			// same flow can't race to CreateEndpoint.
-			core.Go("ns.udp.fwd."+src.String(), func() {
-				defer landed()
-				handle(h, gc, src, dst, demux)
-			})
-			return true // handled
+		if log.Debug {
+			logeif(err)("ns: udp: %s: forwarder: connect: %v; src(%v) dst(%v)",
+				who, err, src, dst)
 		}
+		if !retryLateConnect && err != nil {
+			// endpoint not registered; the deferred landed() releases the
+			// dedupe slot (no goroutine depends on it) and notifies the
+			// handler off the processor goroutine: h.Error may block on
+			// onFlow (up to onFlowTimeout) and would otherwise block this
+			// processor.
+			core.Go("ns.udp.err."+src.String(), func() { h.Error(gc, src, dst, err) })
+			return false // not handled
+		}
+
+		// endpoint registered; the dedupe slot is no longer needed (later
+		// packets of this flow are delivered to the endpoint, not the
+		// forwarder) and will be released by the deferred landed(). Offload
+		// the (potentially blocking) handler -- onFlow, ProxyTo dials,
+		// muxTable.associate etc. -- off the netstack processor goroutine:
+		// gvisor calls the UDP forwarder handler inline (unlike TCP, which
+		// is launched via `go`), so a stuck dial here would wedge packet
+		// delivery for every flow hashed to this processor, stalling egress
+		// (WritePackets).
+		core.Go("ns.udp.fwd."+src.String(), func() {
+			handle(h, gc, src, dst, demux) // gc may be connected
+		})
+		return true // handled
 	})
 }
 
